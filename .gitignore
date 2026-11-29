@@ -1,0 +1,28 @@
+#首次下載環境
+/bin/
+
+# Python 編譯緩存
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Python 虛擬環境
+venv/
+.venv/
+env/
+.env/
+
+# PyCharm/IDE 相關
+.idea/
+*.swp
+*.swo
+*~
+
+# pip 套件資訊
+*.egg-info/
+*.egg
+
+# 其他系統緩存
+.DS_Store
+Thumbs.db
