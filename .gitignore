@@ -26,3 +26,6 @@ env/
 # 其他系統緩存
 .DS_Store
 Thumbs.db
+
+#程式輸出
+/output/
