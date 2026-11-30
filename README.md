@@ -144,12 +144,6 @@ pyinstaller build.spec
 3. 選擇輸出格式與品質
 4. 點擊「開始剪輯」
 
-## ⚖️ 授權
-
-- yt-dlp: MIT License
-- FFmpeg: LGPL v2.1
-- 本專案: MIT
-
 ## 🧪 測試方法
 
 ### 1. 執行除錯測試
@@ -179,10 +173,5 @@ dir dist\
 - **Windows**：使用以上方法
 - **Mac**：安裝 Homebrew，或使用 `pyinstaller` 直接在 Mac 上打包
 
-## 📝 下一步開發建議
-
-1. 實作 `DownloadTab`：下載功能介面
-2. 實作 `EditTab`：剪輯功能介面
-3. 添加下載進度條與回饋
-4. 添加設定頁面以設定下載路徑
-5. 加入快捷鍵與檔案拖曳功能
+### TO-DO
+- 設定記憶

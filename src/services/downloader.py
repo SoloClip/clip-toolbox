@@ -2,16 +2,16 @@
 # -*- coding: utf-8 -*-
 """
 影片下載服務模組
-負責使用 yt-dlp 下載 YouTube 影片
+透過獨立 yt-dlp 執行檔下載影片，不需要 Python yt_dlp 套件。
 """
 
 import os
 import subprocess
 import threading
+import re
 from pathlib import Path
 from typing import Callable, Optional, Dict, Any, List
 from dataclasses import dataclass, field
-
 
 @dataclass
 class DownloadConfig:
@@ -88,9 +88,9 @@ class VideoDownloader:
             yt_dlp_path: yt-dlp 可執行檔路徑
             output_dir: 輸出目錄路徑
         """
-        self.yt_dlp_path = yt_dlp_path
-        self.output_dir = output_dir
-        self.download_dir = output_dir / "downloads"
+        self.yt_dlp_path = Path(yt_dlp_path).resolve()
+        self.output_dir = Path(output_dir)
+        self.download_dir = self.output_dir / "downloads"
 
         # 確保下載目錄存在
         self.download_dir.mkdir(parents=True, exist_ok=True)
@@ -113,11 +113,16 @@ class VideoDownloader:
         self._is_downloading = False
         self._download_thread: Optional[threading.Thread] = None
         self._progress_callback: Optional[Callable[[float, str, str], None]] = None
+        
+        # 用於 exe 下載的進程引用
+        self._process: Optional[subprocess.Popen] = None
+        self._cancel_event = threading.Event()
+        self._state_lock = threading.Lock()
 
     def set_output_dir(self, directory: Path):
-        """設定輸出目錄"""
-        self.output_dir = directory
-        self.download_dir = directory / "downloads"
+        """設定下載目錄 (接受使用者選擇的下載位置，直接設定為 download_dir)"""
+        self.output_dir = Path(directory)
+        self.download_dir = self.output_dir
         self.download_dir.mkdir(parents=True, exist_ok=True)
 
     def set_progress_callback(self, callback: Callable[[float, str, str], None]):
@@ -171,161 +176,227 @@ class VideoDownloader:
         if not self.checkboxes.get("merge_output_format", True):
             opts.pop("merge_output_format", None)
 
-        # 設定畫質
-        # 如果勾選了 avoid_vp09，使用內建的VP09排除格式
+        # 內建畫質選項需包含音訊，並遵守所選解析度上限。
+        quality = self.selected_quality or "best"
+        codec_filter = ""
         if self.checkboxes.get("avoid_vp09", True):
-            # 使用避免 VP09 編碼的格式
-            if self.selected_quality == "best":
-                opts["format"] = "bv*[vcodec!=vp9][vcodec!=vp9.2]+ba/b[vcodec!=vp9][vcodec!=vp9.2]"
-            else:
-                # 使用者選擇的畫質，並排除 VP09
-                opts["format"] = f"{self.selected_quality}/bv*[vcodec!=vp9][vcodec!=vp9.2]+ba/b[vcodec!=vp9][vcodec!=vp9.2]"
-        elif self.selected_quality:
-            opts["format"] = self.selected_quality
+            codec_filter = "[vcodec!^=vp9][vcodec!^=vp09]"
+
+        if quality == "best":
+            opts["format"] = f"bv*{codec_filter}+ba/b{codec_filter}"
+        elif quality == "worst":
+            opts["format"] = f"w{codec_filter}"
+        elif re.fullmatch(r"bv\*\[height<=\d+\]", quality):
+            height_filter = quality[len("bv*"):]
+            opts["format"] = (
+                f"bv*{height_filter}{codec_filter}+ba/"
+                f"b{height_filter}{codec_filter}"
+            )
+        else:
+            # 保留自訂格式選擇器。
+            opts["format"] = quality
 
         return opts
 
+    def _report_progress(self, progress: float, message: str, speed: str):
+        """回報進度；沒有設定回調時也可正常下載。"""
+        if self._progress_callback is not None:
+            self._progress_callback(progress, message, speed)
+
+    def _build_exe_command(self, url: str) -> List[str]:
+        """將原有下載設定轉成 yt-dlp CLI 參數。"""
+        opts = self.build_ydl_opts()
+        cmd = [
+            str(self.yt_dlp_path),
+            "--ignore-config",
+            "--newline",
+            "--progress",
+            "--no-colors",
+            "--encoding", "utf-8",
+        ]
+
+        options = {
+            "format": "-f",
+            "outtmpl": "-o",
+            "concurrent_fragment_downloads": "--concurrent-fragments",
+            "fragment_retries": "--fragment-retries",
+            "retries": "--retries",
+            "merge_output_format": "--merge-output-format",
+        }
+        for key, flag in options.items():
+            if key in opts and opts[key] is not None and opts[key] != "":
+                cmd.extend([flag, str(opts[key])])
+
+        if opts.get("consoletitle"):
+            cmd.append("--console-title")
+
+        if opts.get("writethumbnail"):
+            cmd.append("--embed-thumbnail")
+        else:
+            cmd.extend(["--no-write-thumbnail", "--no-embed-thumbnail"])
+
+        # 對應原程式的 FFmpegMetadata 與 FFmpegConcat。
+        cmd.extend(["--embed-metadata", "--embed-chapters",
+                    "--concat-playlist", "multi_video"])
+
+        # 不讓 --ignore-errors 掩蓋實際失敗。
+        if opts.get("ignoreerrors") in (True, "only_download"):
+            cmd.append("--no-abort-on-error")
+        else:
+            cmd.append("--abort-on-error")
+
+        # 如果 FFmpeg 與 yt-dlp 放在同一個 bin 目錄，
+        # 優先使用專案內的 FFmpeg；否則讓 yt-dlp 從 PATH 尋找。
+        ffmpeg_dir = self.yt_dlp_path.parent
+        if (ffmpeg_dir / "ffmpeg.exe").is_file() or (ffmpeg_dir / "ffmpeg").is_file():
+            cmd.extend(["--ffmpeg-location", str(ffmpeg_dir)])
+
+        # 避免 URL 被解讀為其他命令列選項。
+        cmd.extend(["--", url])
+        return cmd
+
     def _download_worker(self, url: str):
-        """下載工作線程"""
+        """使用獨立 yt-dlp 執行檔下載並即時讀取進度。"""
+        process = None
+        last_error = ""
         try:
-            import yt_dlp
+            if self._cancel_event.is_set():
+                self._report_progress(0, "下載已取消", "取消")
+                return
 
-            # 建立選項
-            opts = self.build_ydl_opts()
+            cmd = self._build_exe_command(url)
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
 
-            # 建立進度回調
-            def progress_hook(d):
-                if d["status"] == "downloading":
-                    progress = d.get("_percent_str", "0%")
-                    speed = d.get("_speed_str", "0 MB/s")
-                    message = d.get("filename", "正在下載...")
+            # 合併 stderr/stdout，避免 stderr 管線塞滿導致下載卡住。
+            with self._state_lock:
+                if not self._cancel_event.is_set():
+                    process = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        env=env,
+                        creationflags=(
+                            subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                        ),
+                    )
+                    self._process = process
 
-                    # 移除 % 符號並轉換為小數
-                    progress_val = float(progress.replace("%", ""))
-                    self._progress_callback(progress_val, message, speed)
+            if process is None:
+                self._report_progress(0, "下載已取消", "取消")
+                return
 
-                elif d["status"] == "finished":
-                    self._progress_callback(100, "下載完成!", "完成")
+            last_progress = None
+            with process.stdout:
+                for raw_line in process.stdout:
+                    if self._cancel_event.is_set():
+                        break
+                    line = raw_line.strip()
+                    if "ERROR:" in line:
+                        last_error = line
 
-            opts["progress_hooks"] = [progress_hook]
+                    if line.startswith("[download]"):
+                        percent_match = re.search(r"(\d+(?:\.\d+)?)%", line)
+                        speed_match = re.search(r"\bat\s+([\d.]+\s*\w+/s)", line)
+                        if percent_match:
+                            progress = min(100.0, float(percent_match.group(1)))
+                            speed = speed_match.group(1) if speed_match else "0 MB/s"
+                            # 100% 只代表某個影音串流下載完成，合併可能仍在進行。
+                            progress = min(progress, 99.0)
+                            current = (progress, speed)
+                            if current != last_progress:
+                                self._report_progress(progress, "正在下載...", speed)
+                                last_progress = current
+                    elif line.startswith(("[Merger]", "[Metadata]", "[EmbedThumbnail]", "[Fixup", "[Concat]")):
+                        self._report_progress(99, "正在處理影片／音訊...", "處理中")
 
-            # 下載影片
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
+            if self._cancel_event.is_set():
+                self._terminate_process(process)
+            return_code = process.wait()
 
+            if self._cancel_event.is_set():
+                self._report_progress(0, "下載已取消", "取消")
+            elif return_code == 0 and not last_error:
+                self._report_progress(100, "下載完成!", "完成")
+            else:
+                detail = last_error or f"yt-dlp 結束代碼：{return_code}"
+                self._report_progress(0, f"下載失敗: {detail}", "失敗")
         except Exception as e:
-            self._progress_callback(0, f"下載失敗: {e}", "失敗")
+            if self._cancel_event.is_set():
+                self._report_progress(0, "下載已取消", "取消")
+            else:
+                self._report_progress(0, f"下載失敗: {e}", "失敗")
         finally:
-            self._is_downloading = False
+            try:
+                if process is not None and process.poll() is None:
+                    self._terminate_process(process)
+            finally:
+                with self._state_lock:
+                    self._process = None
+                    self._is_downloading = False
 
     def download(self, url: str) -> bool:
-        """
-        下載影片
-
-        Args:
-            url: 影片 URL
-
-        Returns:
-            bool: 是否成功下載
-        """
-        if self._is_downloading:
-            return False
-
-        if not self.yt_dlp_path.exists():
-            self._progress_callback(0, "yt-dlp 未安裝", "失敗")
-            return False
-
-        # 使用 yt-dlp Python API 下載
-        self._is_downloading = True
-
-        self._download_thread = threading.Thread(
-            target=self._download_worker,
-            args=(url,),
-            daemon=True
-        )
-        self._download_thread.start()
-
-        return True
+        """保留原有 GUI 介面，直接使用 yt-dlp 執行檔。"""
+        return self.download_with_exe(url)
 
     def download_with_exe(self, url: str) -> bool:
-        """
-        使用執行檔下載影片 (用於即時進度顯示)
-
-        Args:
-            url: 影片 URL
-
-        Returns:
-            bool: 是否成功下載
-        """
-        if self._is_downloading:
-            return False
-
-        if not self.yt_dlp_path.exists():
-            self._progress_callback(0, "yt-dlp 未安裝", "失敗")
-            return False
-
-        self._is_downloading = True
-
-        # 使用子程序下載
-        def run_process():
-            try:
-                opts = self.build_ydl_opts()
-
-                # 建立命令
-                cmd = [str(self.yt_dlp_path)]
-
-                # 加入選項
-                if opts.get("format"):
-                    cmd.extend(["-f", opts["format"]])
-
-                if opts.get("outtmpl"):
-                    cmd.extend(["-o", opts["outtmpl"]])
-
-                if opts.get("writethumbnail"):
-                    cmd.append("--write-thumbnail")
-
-                if opts.get("retries"):
-                    cmd.extend(["--retries", str(opts["retries"])])
-
-                if opts.get("fragment_retries"):
-                    cmd.extend(["--fragment-retries", str(opts["fragment_retries"])])
-
-                if opts.get("ignoreerrors"):
-                    cmd.append("--ignore-errors")
-
-                # 加入 URL
-                cmd.append(url)
-
-                # 執行下載
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True
+        """啟動背景下載；True 表示已啟動，結果由進度回調回報。"""
+        with self._state_lock:
+            if self._is_downloading:
+                return False
+            if not self.yt_dlp_path.is_file():
+                error = f"找不到 yt-dlp 執行檔: {self.yt_dlp_path}"
+            elif not url or not url.strip():
+                error = "請輸入影片網址"
+            else:
+                error = ""
+                self._cancel_event.clear()
+                self._is_downloading = True
+                self._process = None
+                self._download_thread = threading.Thread(
+                    target=self._download_worker,
+                    args=(url.strip(),),
+                    daemon=True,
                 )
+                try:
+                    self._download_thread.start()
+                except Exception as e:
+                    self._is_downloading = False
+                    error = f"無法啟動下載: {e}"
 
-                # 讀取輸出 (簡化版，實際應該解析 progresses)
-                stdout, stderr = process.communicate()
-
-                if process.returncode == 0:
-                    self._progress_callback(100, "下載完成!", "完成")
-                else:
-                    self._progress_callback(0, f"下載失敗: {stderr}", "失敗")
-
-            except Exception as e:
-                self._progress_callback(0, f"下載失敗: {e}", "失敗")
-            finally:
-                self._is_downloading = False
-
-        self._download_thread = threading.Thread(target=run_process, daemon=True)
-        self._download_thread.start()
-
+        if error:
+            self._report_progress(0, error, "失敗")
+            return False
         return True
 
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen):
+        """結束下載執行程序。"""
+        if process.poll() is None:
+            try:
+                process.terminate()
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            except ProcessLookupError:
+                pass
+
     def stop_download(self):
-        """停止下載"""
-        # 注意：這裡僅標記停止，實際子程序需要額外處理
-        self._is_downloading = False
+        """要求停止下載，並終止正在執行的 yt-dlp。"""
+        with self._state_lock:
+            if not self._is_downloading:
+                return
+            self._cancel_event.set()
+            process = self._process
+        if process is not None:
+            self._terminate_process(process)
 
     def is_downloading(self) -> bool:
         """檢查是否正在下載"""

@@ -37,7 +37,7 @@ from PyQt5.QtWidgets import (
     QCheckBox, QHBoxLayout, QFrame, QFileDialog, QProgressBar,
     QSizePolicy, QScrollArea
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QIcon
 
 from src.services.installer import ToolInstaller
@@ -45,6 +45,9 @@ from src.services.downloader import VideoDownloader, QualityOption, QUALITY_OPTI
 
 class MainWindow(QMainWindow):
     """主視窗"""
+
+    # 工作執行緒只發送訊號，不直接操作 Qt 介面。
+    download_progress_signal = pyqtSignal(float, str, str)
     
     def __init__(self):
         super().__init__()
@@ -63,8 +66,11 @@ class MainWindow(QMainWindow):
         # 設定進度回調
         self.installer.set_progress_callback(self.on_progress)
         
-        # 下載進度回調
-        self.downloader.set_progress_callback(self.on_download_progress)
+        # 強制使用佇列連線，讓下載進度在 GUI 主執行緒處理。
+        self.download_progress_signal.connect(
+            self.on_download_progress, Qt.QueuedConnection
+        )
+        self.downloader.set_progress_callback(self.download_progress_signal.emit)
         
         # 建立 UI
         self.setup_ui()
@@ -80,14 +86,20 @@ class MainWindow(QMainWindow):
             self._progress_dialog.setLabelText(f"{message}")
             QApplication.processEvents()
     
+    @pyqtSlot(float, str, str)
     def on_download_progress(self, progress: float, message: str, speed: str):
-        """下載進度回調函數"""
+        """此 Slot 由 GUI 主執行緒執行，安全更新 Qt 元件。"""
         if hasattr(self, 'download_progress_bar') and self.download_progress_bar:
             self.download_progress_bar.setValue(int(progress))
-            self.download_progress_label.setText(f"正在下載... {message} ({speed})")
+            self.download_progress_label.setText(f"{message} ({speed})")
             if hasattr(self, 'speed_label'):
                 self.speed_label.setText(f"下載速度: {speed}")
-            QApplication.processEvents()
+
+            if speed in ("完成", "失敗", "取消"):
+                self.download_btn.setEnabled(True)
+                print(f"[下載] {message}", flush=True)
+
+        # 由 Qt 主事件迴圈正常處理畫面更新，不手動呼叫 processEvents()。
     
     def initialize_tools(self):
         """初始化並確保工具已安裝"""
@@ -128,6 +140,10 @@ class MainWindow(QMainWindow):
         # 執行下載 (進度回調已在 __init__ 中設定)
         if download_func.__name__ == "download_yt_dlp":
             result = self.installer.download_yt_dlp()
+            # 下載完成後更新 yt_dlp_path
+            if result:
+                self.downloader.yt_dlp_path = self.installer.get_yt_dlp_path()
+                print(f"yt-dlp 路徑已更新: {self.downloader.yt_dlp_path}")
         else:
             result = self.installer.download_ffmpeg()
         
@@ -279,7 +295,6 @@ class MainWindow(QMainWindow):
         browse_btn.clicked.connect(self.browse_location)
         
         open_folder_btn = QPushButton("開啟下載資料夾")
-        open_folder_btn.setStyleSheet("background-color: #4CAF50; color: white;")
         open_folder_btn.clicked.connect(self.open_download_folder)
         
         location_layout.addWidget(location_label)
@@ -438,8 +453,8 @@ class MainWindow(QMainWindow):
         # 禁用下載按鈕
         self.download_btn.setEnabled(False)
         
-        # 開始下載
-        success = self.downloader.download(url)
+        # 開始下載 (使用 exe 方式以支援即時進度顯示)
+        success = self.downloader.download_with_exe(url)
         if success:
             print(f"開始下載: {url}")
             self.download_progress_bar.setValue(0)
@@ -489,10 +504,9 @@ class MainWindow(QMainWindow):
 
 def main():
     """主程式入口"""
-    # 設定 Qt 運行時環境
-    # 若需要測試或在無顯示環境下運行，可設定 QT_QPA_PLATFORM=offscreen
-    # 通常在桌面環境下應該使用 Windows 平台顯示 UI
-    
+    # 使用 Qt 自動選擇的原生桌面平台插件（Windows：windows）。
+    # 不在一般桌面程式中預設 offscreen 無視窗模式。
+
     app = QApplication(sys.argv)
     window = MainWindow()
     window.show()
