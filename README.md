@@ -173,6 +173,6 @@ dir dist\
 - **Windows**：使用以上方法
 - **Mac**：安裝 Homebrew，或使用 `pyinstaller` 直接在 Mac 上打包
 
-### TO-DO
+### TO DO
 - 設定記憶
 - 剪輯時同時顯示頭尾截圖

@@ -55,6 +55,11 @@ from src.services.editor import VideoEditor, EncoderType, ProcessingDevice, get_
 from src.services.subtitle import (
     SubtitleGenerator, SubtitleConfig, LANGUAGE_OPTIONS, MODEL_OPTIONS, FORMAT_OPTIONS, list_vulkan_devices
 )
+from src.services.separator import (
+    AudioSeparator, SeparationConfig, list_directml_adapters,
+    MODEL_NAME as SEPARATION_MODEL_NAME, FORMAT_OPTIONS as SEPARATION_FORMAT_OPTIONS,
+    WINDOW_OPTIONS as SEPARATION_WINDOW_OPTIONS,
+)
 
 
 # 下拉選單樣式：選項反白改成「淺藍底 + 深色字」，不會再出現白字看不到的問題
@@ -520,6 +525,7 @@ class MainWindow(QMainWindow):
     download_progress_signal = pyqtSignal(float, str, str)
     clip_progress_signal = pyqtSignal(float, str, str)
     subtitle_progress_signal = pyqtSignal(float, str, str)
+    separation_progress_signal = pyqtSignal(float, str, str)
     media_ready_signal = pyqtSignal(object)
     thumbnail_ready_signal = pyqtSignal(object)
 
@@ -568,6 +574,9 @@ class MainWindow(QMainWindow):
         self.subtitle_progress_signal.connect(self.on_subtitle_progress, Qt.QueuedConnection)
         self.subtitle.set_progress_callback(self.subtitle_progress_signal.emit)
         self._subtitle_close_pending = False
+        self.separator = AudioSeparator(subtitle_root / "output" / "separation", subtitle_root)
+        self.separation_progress_signal.connect(self.on_separation_progress, Qt.QueuedConnection)
+        self.separator.set_progress_callback(self.separation_progress_signal.emit)
         
         # 影片預覽：讀取長度及影格均在背景執行，Qt 介面只在主執行緒更新。
         self._source_generation = 0
@@ -610,8 +619,6 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'download_progress_bar') and self.download_progress_bar:
             self.download_progress_bar.setValue(int(progress))
             self.download_progress_label.setText(f"{message} ({speed})")
-            if hasattr(self, 'speed_label'):
-                self.speed_label.setText(f"下載速度: {speed}")
 
             if speed in ("完成", "失敗", "取消"):
                 self.download_btn.setEnabled(True)
@@ -698,6 +705,7 @@ class MainWindow(QMainWindow):
         tab_widget.addTab(self.create_download_tab(), "📥 下載影片")
         tab_widget.addTab(self.create_edit_tab(), "✂️ 剪輯影片")
         tab_widget.addTab(self.create_subtitle_tab(), "📝 字幕轉錄")
+        tab_widget.addTab(self.create_separation_tab(), "🎵 語音分離")
         tab_widget.addTab(self.create_settings_tab(), "⚙️ 設定")
         
         self.setCentralWidget(tab_widget)
@@ -852,6 +860,7 @@ class MainWindow(QMainWindow):
         
         self.cb_avoid_vp09 = QCheckBox("避免 VP09 編碼")
         self.cb_avoid_vp09.setChecked(True)
+        self.cb_avoid_vp09.setToolTip("部分剪輯軟體無法很好支援VP09影片")
         
         self.cb_retries = QCheckBox("自動重試")
         self.cb_retries.setChecked(True)
@@ -892,10 +901,6 @@ class MainWindow(QMainWindow):
         self.download_btn.setMinimumHeight(50)
         self.download_btn.clicked.connect(self.start_download)
         
-        # 下載速度顯示
-        self.speed_label = QLabel("下載速度: 尚未開始")
-        self.speed_label.setStyleSheet("color: #666;")
-        
         # 進度條
         self.download_progress_bar = QProgressBar()
         self.download_progress_bar.setRange(0, 100)
@@ -924,7 +929,6 @@ class MainWindow(QMainWindow):
         
         # 將所有元素放入主布局
         main_layout.addWidget(self.download_btn)
-        main_layout.addWidget(self.speed_label)
         main_layout.addWidget(self.download_progress_bar)
         main_layout.addWidget(self.download_progress_label)
         main_layout.addWidget(self.stop_btn)
@@ -1850,14 +1854,251 @@ class MainWindow(QMainWindow):
                 self.subtitle_status_label.setText("字幕轉錄失敗：" + message)
                 QMessageBox.warning(self, "字幕轉錄失敗", message)
 
+    def create_separation_tab(self):
+        """語音與背景音樂分離：使用固定授權模型，支援 DirectML 或 CPU。"""
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(10)
+        title = QLabel("🎵 語音與背景音樂分離")
+        title.setStyleSheet("font-size: 18px; font-weight: bold; padding: 10px;")
+        layout.addWidget(title)
+        desc = QLabel("選擇影片或音訊，在本機將語音與背景音樂／環境音分離成兩個音訊檔。")
+        desc.setStyleSheet("color: #666;")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        source_frame = QFrame()
+        source_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        source_layout = QHBoxLayout(source_frame)
+        self.separation_source_input = QLineEdit()
+        self.separation_source_input.setPlaceholderText("請輸入或瀏覽影片／音訊檔案路徑...")
+        self.separation_source_input.setMinimumHeight(40)
+        self.separation_source_input.setStyleSheet("font-size: 14px; padding: 5px;")
+        self.separation_browse_btn = QPushButton("瀏覽...")
+        self.separation_browse_btn.setFixedWidth(80)
+        self.separation_browse_btn.clicked.connect(self.browse_separation_file)
+        source_layout.addWidget(QLabel("來源檔案:"))
+        source_layout.addWidget(self.separation_source_input, 1)
+        source_layout.addWidget(self.separation_browse_btn)
+        layout.addWidget(source_frame)
+
+        def combo_panel(label_text, options):
+            frame = QFrame()
+            frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+            panel = QVBoxLayout(frame)
+            label = QLabel(label_text)
+            label.setStyleSheet("font-weight: bold;")
+            panel.addWidget(label)
+            combo = QComboBox()
+            for label, value in options:
+                combo.addItem(label, value)
+            combo.setMinimumHeight(40)
+            combo.setStyleSheet(COMBO_STYLE)
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(14)
+            combo.view().setMinimumWidth(max(
+                combo.fontMetrics().horizontalAdvance(combo.itemText(i))
+                for i in range(combo.count())
+            ) + 50)
+            panel.addWidget(combo)
+            return frame, combo
+
+        # DirectML 的設備索引來自 DXGI，而不是其他分頁的 Vulkan / CUDA 順序。
+        adapter_error = ""
+        try:
+            adapters = list_directml_adapters()
+        except (OSError, RuntimeError) as exc:
+            adapters, adapter_error = [], str(exc)
+        device_options = [(f"GPU{a.index}: {a.name} [DirectML]", a) for a in adapters]
+        cpu_name = next((p[1] for p in self.processors if p[0] == "cpu"), "CPU")
+        device_options.append((cpu_name, None))
+        row = QHBoxLayout()
+        device_frame, self.separation_device_combo = combo_panel("處理設備:", device_options)
+        format_frame, self.separation_format_combo = combo_panel("音訊格式:", SEPARATION_FORMAT_OPTIONS)
+        row.addWidget(device_frame, 1)
+        row.addWidget(format_frame, 1)
+        layout.addLayout(row)
+        model_row = QHBoxLayout()
+        model_frame = QFrame()
+        model_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        model_lay = QVBoxLayout(model_frame)
+        model_label = QLabel("分離模型:")
+        model_label.setStyleSheet("font-weight: bold;")
+        model_lay.addWidget(model_label)
+        model_name = QLabel(SEPARATION_MODEL_NAME)
+        model_name.setWordWrap(True)
+        model_lay.addWidget(model_name)
+        chunk_frame, self.separation_window_combo = combo_panel("處理分段:", SEPARATION_WINDOW_OPTIONS)
+        self.separation_window_combo.setToolTip("8 秒為原模型建議，4 秒可降低顯存需求但可能影響品質。")
+        model_row.addWidget(model_frame, 1)
+        model_row.addWidget(chunk_frame, 1)
+        layout.addLayout(model_row)
+        note = QLabel(
+            "首次使用會下載固定版本及授權文件（約 129 MB），儲存於 bin/models/voice-isolator/。"
+            "語音輸出為單聲道，背景保留雙聲道；預設 MP3（320 kbps）。"
+            "適合影片對話及錄音，不保證將歌曲所有演唱聲完全移除。"
+            "若指定 GPU 無法執行，請手動選擇其他設備或 CPU。"
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #666; font-size: 12px;")
+        layout.addWidget(note)
+        if not adapters:
+            reason = (f"DirectML 顯卡偵測失敗：{adapter_error}" if adapter_error else
+                      "未偵測到可列舉的 DirectML GPU。" if os.name == "nt" else
+                      "目前 Linux / macOS 版本使用 CPU；DirectML GPU 加速限 Windows。")
+            info = QLabel(reason)
+            info.setWordWrap(True)
+            info.setStyleSheet("color: #956500;")
+            layout.addWidget(info)
+
+        output_frame = QFrame()
+        output_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        output_layout = QHBoxLayout(output_frame)
+        self.separation_output_input = QLineEdit(str(self.separator.output_dir))
+        self.separation_output_input.setReadOnly(True)
+        self.separation_output_browse_btn = QPushButton("瀏覽...")
+        self.separation_output_browse_btn.setFixedWidth(80)
+        self.separation_output_browse_btn.clicked.connect(self.browse_separation_output_folder)
+        open_btn = QPushButton("開啟資料夾")
+        open_btn.clicked.connect(self.open_separation_folder)
+        output_layout.addWidget(QLabel("輸出位置:"))
+        output_layout.addWidget(self.separation_output_input, 1)
+        output_layout.addWidget(self.separation_output_browse_btn)
+        output_layout.addWidget(open_btn)
+        layout.addWidget(output_frame)
+
+        self.separation_start_btn = QPushButton("開始分離")
+        self.separation_start_btn.setMinimumHeight(50)
+        self.separation_start_btn.setStyleSheet(self.clip_start_btn.styleSheet())
+        self.separation_start_btn.clicked.connect(self.start_separation)
+        self.separation_stop_btn = QPushButton("停止分離")
+        self.separation_stop_btn.setFixedHeight(40)
+        self.separation_stop_btn.setStyleSheet(self.clip_stop_btn.styleSheet() +
+                                               "QPushButton:disabled { background-color: #cccccc; }")
+        self.separation_stop_btn.clicked.connect(self.stop_separation)
+        self.separation_stop_btn.setEnabled(False)
+        self.separation_progress_bar = QProgressBar()
+        self.separation_progress_bar.setRange(0, 100)
+        self.separation_progress_bar.setValue(0)
+        self.separation_status_label = QLabel("就緒")
+        self.separation_status_label.setStyleSheet("color: #666;")
+        self.separation_status_label.setWordWrap(True)
+        for item in (self.separation_start_btn, self.separation_stop_btn,
+                     self.separation_progress_bar, self.separation_status_label):
+            layout.addWidget(item)
+        layout.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(widget)
+        return scroll
+
+    def browse_separation_file(self):
+        current = self.separation_source_input.text().strip()
+        initial = Path(current).parent if current else OUTPUT_DIR / "downloads"
+        if not initial.is_dir():
+            initial = self.separator.app_root
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "選擇影片或音訊", str(initial),
+            "影片與音訊 (*.mp4 *.mkv *.mov *.avi *.webm *.wmv *.flv *.ts *.m4v "
+            "*.mp3 *.wav *.m4a *.aac *.flac *.ogg *.opus *.wma);;所有檔案 (*)"
+        )
+        if filename:
+            self.separation_source_input.setText(filename)
+
+    def browse_separation_output_folder(self):
+        if self.separator.is_processing():
+            return
+        current = self.separator.output_dir
+        initial = current if current.is_dir() else current.parent
+        if not initial.is_dir():
+            initial = self.separator.app_root
+        directory = QFileDialog.getExistingDirectory(self, "選擇音訊分離輸出資料夾", str(initial))
+        if directory:
+            try:
+                folder = Path(directory).expanduser().resolve()
+                if not folder.is_dir():
+                    raise RuntimeError("選擇的資料夾不存在。")
+                self.separator.output_dir = folder
+                self.separation_output_input.setText(str(folder))
+            except (OSError, RuntimeError) as exc:
+                QMessageBox.warning(self, "無法選擇輸出資料夾", str(exc))
+
+    def open_separation_folder(self):
+        try:
+            folder = self.separator.output_dir
+            folder.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(str(folder))
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(folder)])
+        except Exception as exc:
+            QMessageBox.warning(self, "無法開啟資料夾", str(exc))
+
+    def _set_separation_running(self, running):
+        self.separation_start_btn.setEnabled(not running)
+        self.separation_stop_btn.setEnabled(running)
+        for control in (self.separation_source_input, self.separation_browse_btn,
+                        self.separation_device_combo, self.separation_format_combo,
+                        self.separation_window_combo, self.separation_output_browse_btn):
+            control.setEnabled(not running)
+
+    def start_separation(self):
+        if self.separator.is_processing():
+            return
+        source = self.separation_source_input.text().strip().strip('"')
+        if not source or not Path(source).is_file():
+            QMessageBox.warning(self, "來源檔案", "請選擇有效的影片或音訊檔案。")
+            return
+        config = SeparationConfig(
+            source=source,
+            output_format=self.separation_format_combo.currentData(),
+            window_seconds=self.separation_window_combo.currentData(),
+            adapter=self.separation_device_combo.currentData(),
+        )
+        self._set_separation_running(True)
+        self.separation_progress_bar.setValue(0)
+        self.separation_status_label.setText("正在準備語音分離模型...")
+        try:
+            if not self.separator.start(config, ffmpeg_path=self.installer.get_ffmpeg_path()):
+                self._set_separation_running(False)
+        except Exception as exc:
+            self._set_separation_running(False)
+            self.separation_status_label.setText("語音分離啟動失敗：" + str(exc))
+            QMessageBox.warning(self, "語音分離啟動失敗", str(exc))
+
+    def stop_separation(self):
+        if self.separator.is_processing():
+            self.separation_stop_btn.setEnabled(False)
+            self.separation_status_label.setText("正在停止語音分離...")
+            self.separator.stop()
+
+    @pyqtSlot(float, str, str)
+    def on_separation_progress(self, progress, message, state):
+        self.separation_progress_bar.setValue(int(progress))
+        if state == "處理中" and not self.separation_stop_btn.isEnabled():
+            return
+        self.separation_status_label.setText(message)
+        if state in ("完成", "失敗", "取消"):
+            self._set_separation_running(False)
+            if self._subtitle_close_pending:
+                QTimer.singleShot(0, self.close)
+            elif state == "失敗":
+                self.separation_status_label.setText("語音分離失敗：" + message)
+                QMessageBox.warning(self, "語音分離失敗", message)
+
     def closeEvent(self, event):
-        # 關閉程式前，避免留下持續運算的 Whisper 子程序。
-        if self.subtitle.is_processing():
+        # 字幕與語音分離都停止後才關閉程式，避免留下運算或未完成的檔案。
+        if self.subtitle.is_processing() or self.separator.is_processing():
             event.ignore()
             if not self._subtitle_close_pending:
                 self._subtitle_close_pending = True
-                self.stop_subtitle()
-                self.subtitle_status_label.setText("正在停止字幕轉錄，完成後將關閉視窗...")
+                if self.subtitle.is_processing():
+                    self.stop_subtitle()
+                    self.subtitle_status_label.setText("正在停止字幕轉錄，完成後將關閉視窗...")
+                if self.separator.is_processing():
+                    self.stop_separation()
+                    self.separation_status_label.setText("正在停止語音分離，完成後將關閉視窗...")
             return
         super().closeEvent(event)
 
