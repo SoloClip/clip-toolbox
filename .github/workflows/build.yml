@@ -1,0 +1,153 @@
+name: Build and Release VideoToolbox
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: Windows-x64
+            architecture: x64
+
+          - os: ubuntu-24.04
+            platform: Linux-x64
+            architecture: x64
+
+          - os: macos-15
+            platform: macOS-arm64
+            architecture: arm64
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.14.3'
+          architecture: ${{ matrix.architecture }}
+
+      - name: Install Linux Qt dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libx11-xcb1 libxcb-xinerama0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python --version
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install 'pyinstaller>=6.15,<7'
+          python -m pip check
+
+      - name: Check application
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        timeout-minutes: 5
+        run: |
+          python -m compileall -q main.py src
+          python -c "import main; print('Application imports successfully')"
+
+      - name: Build portable application
+        shell: bash
+        run: |
+          extra=()
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            extra+=(--windowed)
+          fi
+          python -m PyInstaller --noconfirm --clean --onedir --contents-directory . --name VideoToolbox "${extra[@]}" main.py
+
+      - name: Prepare package directory
+        shell: bash
+        run: |
+          test -d dist/VideoToolbox
+          mkdir -p dist/VideoToolbox/bin dist/VideoToolbox/output release
+
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            test -f dist/VideoToolbox/VideoToolbox.exe
+          else
+            test -x dist/VideoToolbox/VideoToolbox
+          fi
+
+          for entry in LICENSE LICENSE.txt LICENSE.md COPYING COPYING.txt THIRD_PARTY_LICENSES THIRD_PARTY_LICENSES.txt THIRD_PARTY_LICENSES.md; do
+            if [ -e "$entry" ]; then
+              cp -R "$entry" dist/VideoToolbox/
+            fi
+          done
+
+      - name: Archive Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/VideoToolbox -DestinationPath 'release/VideoToolbox-${{ matrix.platform }}.zip' -Force
+
+      - name: Archive Linux and macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          tar -czf "release/VideoToolbox-${{ matrix.platform }}.tar.gz" -C dist VideoToolbox
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: package-${{ matrix.platform }}
+          path: release/VideoToolbox-*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all platform packages
+        uses: actions/download-artifact@v6
+        with:
+          pattern: package-*
+          path: release
+          merge-multiple: true
+
+      - name: Verify all packages
+        shell: bash
+        run: |
+          test -f release/VideoToolbox-Windows-x64.zip
+          test -f release/VideoToolbox-Linux-x64.tar.gz
+          test -f release/VideoToolbox-macOS-arm64.tar.gz
+
+      - name: Create release and upload assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

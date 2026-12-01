@@ -416,6 +416,34 @@ class VideoDownloader:
         else:
             subprocess.run(["xdg-open", str(self.download_dir)])
 
+    def get_recent_downloaded_files(self, limit: int = 5) -> List[Path]:
+        """
+        取得最近下載的檔案列表
+        
+        Args:
+            limit: 返回的最大檔案數
+            
+        Returns:
+            最近下載的檔案路徑列表
+        """
+        if not self.download_dir.exists():
+            return []
+        
+        # 取得所有常見影片格式的檔案
+        video_extensions = ['.mp4', '.mkv', '.avi', '.mov', '.webm', '.flv', '.wmv']
+        files = []
+        
+        for ext in video_extensions:
+            for file_path in self.download_dir.glob(f"*{ext}"):
+                if file_path.is_file():
+                    files.append((file_path, file_path.stat().st_mtime))
+        
+        # 按修改時間排序 (新到舊)
+        files.sort(key=lambda x: x[1], reverse=True)
+        
+        # 返回路徑列表
+        return [f[0] for f in files[:limit]]
+
 
 if __name__ == "__main__":
     # 測試

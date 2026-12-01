@@ -7,6 +7,9 @@ Video Downloader & Editor
 
 import sys
 import os
+import re
+import platform
+import subprocess
 from pathlib import Path
 import PyQt5
 
@@ -35,20 +38,162 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout,
     QLabel, QProgressDialog, QLineEdit, QPushButton, QComboBox,
     QCheckBox, QHBoxLayout, QFrame, QFileDialog, QProgressBar,
-    QSizePolicy, QScrollArea
+    QSizePolicy, QScrollArea, QGraphicsView, QGraphicsScene,
+    QSlider, QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QIcon
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QSize, QEvent, QRegExp
+from PyQt5.QtGui import QIcon, QPixmap, QImage, QRegExpValidator
 
 from src.services.installer import ToolInstaller
 from src.services.downloader import VideoDownloader, QualityOption, QUALITY_OPTIONS
+from src.services.editor import VideoEditor, EncoderType, ProcessingDevice
+
+
+# 下拉選單樣式：選項反白改成「淺藍底 + 深色字」，不會再出現白字看不到的問題
+COMBO_STYLE = """
+QComboBox {
+    font-size: 14px;
+    padding: 5px;
+}
+QComboBox QAbstractItemView {
+    background-color: white;
+    color: #222222;
+    selection-background-color: #BBDEFB;
+    selection-color: #111111;
+    outline: 0;
+}
+QComboBox QAbstractItemView::item {
+    min-height: 28px;
+    padding-left: 6px;
+}
+QComboBox QAbstractItemView::item:hover,
+QComboBox QAbstractItemView::item:selected {
+    background-color: #BBDEFB;
+    color: #111111;
+}
+"""
+
+# 虛擬顯示卡 / 遠端桌面驅動，不應出現在處理設備清單
+_VIRTUAL_GPU_KEYWORDS = (
+    "microsoft basic", "microsoft remote", "remote display",
+    "virtual", "parsec", "indirect display",
+)
+
+
+def _run_command(args, timeout=10) -> str:
+    """執行外部指令並回傳標準輸出（失敗回傳空字串，且不會跳出黑色命令列視窗）"""
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            timeout=timeout,
+            creationflags=flags,
+        )
+        return result.stdout if result.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _classify_gpu(name: str) -> str:
+    """依型號判斷是獨顯或內顯（對應 editor.set_device 使用的字串）"""
+    n = name.lower()
+    if any(k in n for k in ("nvidia", "geforce", "quadro", "rtx", "gtx")):
+        return "discrete_gpu"
+    if "intel" in n:
+        return "discrete_gpu" if re.search(r"\barc\b", n) else "integrated_gpu"
+    if "amd" in n or "radeon" in n:
+        # 內顯通常叫 "AMD Radeon(TM) Graphics" / "Radeon 780M"，獨顯有 RX / Pro 等字樣
+        if re.search(r"\brx\s*\d|radeon pro|\bvega (56|64)\b", n):
+            return "discrete_gpu"
+        return "integrated_gpu"
+    return "discrete_gpu"
+
+
+def detect_processors():
+    """
+    偵測本機所有 GPU 與 CPU。
+    回傳 [(kind, 顯示名稱), ...]，順序：獨顯 → 內顯 → CPU。
+    kind 為 "discrete_gpu" / "integrated_gpu" / "cpu"。
+    """
+    gpu_names = []
+    cpu_name = ""
+
+    if os.name == "nt":
+        out = _run_command([
+            "powershell", "-NoProfile", "-Command",
+            "(Get-CimInstance Win32_VideoController).Name",
+        ])
+        gpu_names = [line.strip() for line in out.splitlines() if line.strip()]
+
+        out = _run_command([
+            "powershell", "-NoProfile", "-Command",
+            "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name",
+        ])
+        cpu_name = out.strip()
+
+    # 備援：用 nvidia-smi 取得 NVIDIA 顯卡型號
+    if not gpu_names:
+        out = _run_command(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"])
+        gpu_names = [line.strip() for line in out.splitlines() if line.strip()]
+
+    if not cpu_name:
+        cpu_name = platform.processor().strip() or "未知 CPU"
+
+    # 過濾虛擬顯示卡
+    gpu_names = [
+        g for g in gpu_names
+        if not any(k in g.lower() for k in _VIRTUAL_GPU_KEYWORDS)
+    ]
+
+    gpus = [(_classify_gpu(name), name) for name in gpu_names]
+    gpus.sort(key=lambda item: 0 if item[0] == "discrete_gpu" else 1)
+
+    processors = [(kind, f"GPU: {name}") for kind, name in gpus]
+    processors.append(("cpu", f"CPU: {cpu_name}"))
+    return processors
+
+
+class ThumbnailUpdateEvent(QEvent):
+    """縮圖更新事件"""
+    # 定義自訂事件類型
+    EventType = QEvent.registerEventType()
+    
+    def __init__(self, thumbnail_data: bytes, time_offset: float):
+        super().__init__(ThumbnailUpdateEvent.EventType)
+        self.thumbnail_data = thumbnail_data
+        self.time_offset = time_offset
+
+
+class ThumbnailView(QGraphicsView):
+    """處理縮圖更新事件的 QGraphicsView"""
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._main_window = None
+    
+    def set_main_window(self, main_window):
+        """設定主視窗引用，用於事件轉發"""
+        self._main_window = main_window
+    
+    def event(self, event):
+        """處理事件"""
+        if isinstance(event, ThumbnailUpdateEvent) and self._main_window:
+            # 轉發事件給主視窗處理
+            self._main_window.handle_thumbnail_update(event)
+            return True
+        return super().event(event)
+
 
 class MainWindow(QMainWindow):
     """主視窗"""
 
     # 工作執行緒只發送訊號，不直接操作 Qt 介面。
     download_progress_signal = pyqtSignal(float, str, str)
-    
+    clip_progress_signal = pyqtSignal(float, str, str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("剪輯工具箱")
@@ -71,6 +216,22 @@ class MainWindow(QMainWindow):
             self.on_download_progress, Qt.QueuedConnection
         )
         self.downloader.set_progress_callback(self.download_progress_signal.emit)
+        
+        # 初始化視訊編輯器
+        ffmpeg_path = self.installer.get_ffmpeg_path()
+        self.editor = VideoEditor(
+            ffmpeg_path=ffmpeg_path,
+            output_base_dir=OUTPUT_DIR
+        )
+        
+        # 剪輯進度同樣透過 signal 轉到 GUI 主執行緒
+        self.clip_progress_signal.connect(
+            self.on_clip_progress, Qt.QueuedConnection
+        )
+        self.editor.set_progress_callback(self.clip_progress_signal.emit)
+        
+        # 偵測所有 GPU / CPU 型號（供「處理設備」下拉選單使用）
+        self.processors = detect_processors()
         
         # 建立 UI
         self.setup_ui()
@@ -128,6 +289,18 @@ class MainWindow(QMainWindow):
         
         # 初始化完成後更新首頁工具狀態顯示
         self.refresh_home_status()
+    
+    @pyqtSlot(float, str, str)
+    def on_clip_progress(self, progress: float, message: str, detail: str):
+        """剪輯進度回調函數"""
+        if hasattr(self, 'clip_progress_bar') and self.clip_progress_bar:
+            self.clip_progress_bar.setValue(int(progress))
+        if hasattr(self, 'clip_status_label') and self.clip_status_label:
+            self.clip_status_label.setText(f"{message} {detail}" if detail else message)
+        
+        if message in ("完成", "失敗", "取消"):
+            if hasattr(self, 'clip_start_btn'):
+                self.clip_start_btn.setEnabled(True)
     
     def show_download_dialog(self, title: str, download_func):
         """顯示下載進度對話框"""
@@ -203,7 +376,7 @@ class MainWindow(QMainWindow):
             layout.insertWidget(1, status)
     
     def create_home_tab(self):
-        """建立首頁 (不檢查工具狀態，由 refresh_home_status 處理)"""
+        """建立首頁"""
         widget = QWidget()
         layout = QVBoxLayout()
         
@@ -270,12 +443,7 @@ class MainWindow(QMainWindow):
             self.quality_combo.addItem(opt.label, opt.value)
         self.quality_combo.setCurrentIndex(0)
         self.quality_combo.setMinimumWidth(300)
-        self.quality_combo.setStyleSheet("""
-            QComboBox {
-                font-size: 14px;
-                padding: 5px;
-            }
-        """)
+        self.quality_combo.setStyleSheet(COMBO_STYLE)
         
         quality_layout.addWidget(quality_label)
         quality_layout.addWidget(self.quality_combo)
@@ -409,6 +577,17 @@ class MainWindow(QMainWindow):
         if clipboard.mimeData().hasText():
             self.url_input.setText(clipboard.text())
     
+    def time_str_to_seconds(self, time_str: str) -> float:
+        """將 hh:mm:ss 格式時間轉為秒數"""
+        try:
+            parts = time_str.strip().split(":")
+            if len(parts) == 3:
+                hours, minutes, seconds = map(float, parts)
+                return hours * 3600 + minutes * 60 + seconds
+            return 0.0
+        except (ValueError, AttributeError):
+            return 0.0
+    
     def browse_location(self):
         """瀏覽下載位置"""
         current_path = self.location_input.text()
@@ -485,12 +664,444 @@ class MainWindow(QMainWindow):
             self.download_btn.setEnabled(True)
             self.download_progress_label.setText("已停止下載")
     
+    def get_source_path(self):
+        """取得來源影片路徑 (沒有輸入時回傳 None)；會自動去掉「複製為路徑」帶的引號"""
+        text = self.source_input.text().strip().strip('"')
+        return Path(text) if text else None
+    
+    def on_source_changed(self, _text: str):
+        """來源路徑變更：路徑是有效檔案才啟用「開始剪輯」"""
+        source_path = self.get_source_path()
+        is_valid = bool(source_path and source_path.is_file())
+        
+        # 剪輯進行中不要被輸入框改動重新啟用按鈕
+        if not self.editor.is_processing():
+            self.clip_start_btn.setEnabled(is_valid)
+    
+    def _has_cuda(self) -> bool:
+        """檢查是否具有 CUDA 支持"""
+        try:
+            result = subprocess.run(
+                ["nvidia-smi"],
+                capture_output=True,
+                timeout=5
+            )
+            return result.returncode == 0
+        except:
+            return False
+    
+    def toggle_device_selection(self):
+        """切換設備選擇模式"""
+        is_gpu_enabled = self.cb_cpu_gpu.isChecked()
+        self.device_combo.setEnabled(is_gpu_enabled)
+        
+        if is_gpu_enabled:
+            # 回到清單第一項 (優先是獨顯)
+            self.device_combo.setCurrentIndex(0)
+        else:
+            # 不使用 GPU，切換到 CPU 那一項
+            cpu_index = self.device_combo.findData("cpu")
+            if cpu_index >= 0:
+                self.device_combo.setCurrentIndex(cpu_index)
+            self.editor.set_device("cpu")
+    
+    def on_device_selected(self):
+        """設備選擇變更"""
+        selected_device = self.device_combo.currentData()
+        self.editor.set_device(selected_device)
+        
+        # 如果選擇的是 NVIDIA 獨顯，檢查 CUDA 可用性
+        if (
+            selected_device == "discrete_gpu"
+            and "nvidia" in self.device_combo.currentText().lower()
+            and not self._has_cuda()
+        ):
+            print("⚠ 注意：未偵測到 NVIDIA 驅動 (nvidia-smi)，獨顯編碼可能不可用")
+    
+    def update_thumbnail_now(self):
+        """立即更新縮圖"""
+        source_path = self.get_source_path()
+        if not source_path or not source_path.is_file():
+            return
+        
+        time_offset = self.time_str_to_seconds(self.start_time_input.text())
+        
+        # 取得縮圖
+        self._update_thumbnail_async(source_path, time_offset)
+    
+    def update_thumbnail_preview(self, value: int):
+        """縮圖滑桿預覽更新"""
+        # 這裡可以根據滑桿值動態更新縮圖
+        pass
+    
+    def _update_thumbnail_async(self, video_path: Path, time_offset: float):
+        """非同步取得縮圖"""
+        import threading
+        
+        def worker():
+            thumbnail_data = self.editor.get_thumbnail(video_path, time_offset)
+            if thumbnail_data:
+                # 在 GUI 執行緒中更新
+                from PyQt5.QtWidgets import QApplication
+                QApplication.postEvent(
+                    self.thumbnail_view,
+                    ThumbnailUpdateEvent(thumbnail_data, time_offset)
+                )
+        
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+    
+    def browse_output_folder(self):
+        """瀏覽輸出資料夾"""
+        directory = QFileDialog.getExistingDirectory(
+            self,
+            "選擇輸出資料夾",
+            str(OUTPUT_DIR / "clips")
+        )
+        if directory:
+            self.output_path_input.setText(directory)
+    
+    def browse_source_file(self):
+        """瀏覽來源影片檔案"""
+        filters = "影片檔案 (*.mp4 *.avi *.mov *.mkv *.flv *.wmv *.webm);;All Files (*)"
+        
+        # 預設開啟目前輸入路徑所在的資料夾，沒有的話開啟下載資料夾
+        start_dir = str(OUTPUT_DIR / "downloads")
+        current = self.get_source_path()
+        if current and current.parent.exists():
+            start_dir = str(current.parent)
+        
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "選擇來源影片檔案",
+            start_dir,
+            filters
+        )
+        if file_path:
+            video_path = Path(file_path)
+            
+            # 填入路徑輸入框，並讓游標回到最左邊 (長路徑也從開頭顯示)
+            self.source_input.setText(str(video_path))
+            self.source_input.setCursorPosition(0)
+            
+            # 更新編輯器來源
+            self.editor.set_source_file(video_path)
+            
+            # 新增影片到下載列表
+            self.editor.add_downloaded_video(video_path)
+    
+    def open_output_folder(self):
+        """開啟輸出資料夾"""
+        output_dir = str(OUTPUT_DIR / "clips")
+        if platform.system() == "Windows":
+            os.startfile(output_dir)
+        elif platform.system() == "Darwin":
+            subprocess.run(["open", output_dir])
+        else:
+            subprocess.run(["xdg-open", output_dir])
+    
+    def start_clip(self):
+        """開始剪輯"""
+        # 取得來源檔案
+        source_path = self.get_source_path()
+        if source_path is None:
+            self.clip_status_label.setText("⚠ 請先選擇來源影片")
+            return
+        
+        if not source_path.is_file():
+            self.clip_status_label.setText("⚠ 來源檔案不存在")
+            return
+        
+        # 設定剪輯參數
+        self.editor.set_source_file(source_path)
+        self.editor.set_encoder(self.encoder_combo.currentData())
+        
+        # 取得設備
+        device = self.device_combo.currentData()
+        self.editor.set_device(device)
+        
+        # 設定時間
+        self.editor.config.start_time = self.time_str_to_seconds(self.start_time_input.text())
+        self.editor.config.end_time = self.time_str_to_seconds(self.end_time_input.text())
+        
+        # 設定輸出路徑
+        output_path = Path(self.output_path_input.text())
+        output_path.mkdir(parents=True, exist_ok=True)
+        output_filename = f"clip_{source_path.stem}.mp4"
+        self.editor.set_output_path(output_path / output_filename)
+        
+        # 停用按鈕
+        self.clip_start_btn.setEnabled(False)
+        self.clip_status_label.setText("正在剪輯...")
+        
+        # 開始剪輯
+        success = self.editor.start_clip()
+        if not success:
+            self.clip_status_label.setText("❌ 剪輯啟動失敗")
+            self.clip_start_btn.setEnabled(True)
+    
     def create_edit_tab(self):
         """建立剪輯影片分頁"""
         widget = QWidget()
-        layout = QVBoxLayout()
-        layout.addWidget(QLabel("✂️ 剪輯影片功能\n(開發中...)", alignment=Qt.AlignCenter))
-        widget.setLayout(layout)
+        main_layout = QVBoxLayout()
+        main_layout.setSpacing(10)
+        
+        # 標題
+        title = QLabel("✂️ 影片剪輯工具")
+        title.setStyleSheet("font-size: 18px; font-weight: bold; padding: 10px;")
+        main_layout.addWidget(title)
+        
+        # 說明文字
+        desc = QLabel("選擇來源影片，設定剪輯時間與參數，開始剪輯")
+        desc.setStyleSheet("color: #666;")
+        desc.setWordWrap(True)
+        main_layout.addWidget(desc)
+        
+        # 來源檔案選擇區塊 (路徑輸入框 + 瀏覽按鈕，與下載位置同樣式)
+        source_frame = QFrame()
+        source_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        source_layout = QHBoxLayout()
+        
+        source_label = QLabel("來源影片:")
+        self.source_input = QLineEdit()
+        self.source_input.setPlaceholderText("請輸入或瀏覽影片檔案路徑...")
+        self.source_input.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.source_input.setMinimumHeight(40)
+        self.source_input.setStyleSheet("font-size: 14px; padding: 5px;")
+        self.source_input.textChanged.connect(self.on_source_changed)
+        
+        browse_btn = QPushButton("瀏覽...")
+        browse_btn.setFixedWidth(80)
+        browse_btn.clicked.connect(self.browse_source_file)
+        
+        source_layout.addWidget(source_label)
+        source_layout.addWidget(self.source_input)
+        source_layout.addWidget(browse_btn)
+        source_frame.setLayout(source_layout)
+        main_layout.addWidget(source_frame)
+        
+        # 時間輸入區塊
+        time_frame = QFrame()
+        time_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        time_layout = QFormLayout()
+        
+        # 時間格式驗證RegularExpression: hh:mm:ss
+        time_regex = QRegExp(r"([01]?[0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9])")
+        time_validator = QRegExpValidator(time_regex, None)
+        
+        # 開始時間 (hh:mm:ss 格式)
+        self.start_time_input = QLineEdit("00:00:00")
+        self.start_time_input.setValidator(time_validator)
+        self.start_time_input.setPlaceholderText("hh:mm:ss")
+        
+        # 結束時間 (hh:mm:ss 格式)
+        self.end_time_input = QLineEdit("00:00:10")
+        self.end_time_input.setValidator(time_validator)
+        self.end_time_input.setPlaceholderText("hh:mm:ss")
+        
+        time_layout.addRow("開始時間:", self.start_time_input)
+        time_layout.addRow("結束時間:", self.end_time_input)
+        time_frame.setLayout(time_layout)
+        main_layout.addWidget(time_frame)
+        
+        # 縮圖預覽區塊
+        thumbnail_frame = QFrame()
+        thumbnail_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        thumbnail_layout = QVBoxLayout()
+        
+        thumbnail_label = QLabel("影片縮圖預覽:")
+        thumbnail_label.setStyleSheet("font-weight: bold;")
+        
+        # 縮圖顯示區
+        self.thumbnail_view = ThumbnailView()
+        self.thumbnail_view.set_main_window(self)
+        self.thumbnail_view.setFixedSize(400, 225)
+        self.thumbnail_scene = QGraphicsScene()
+        self.thumbnail_view.setScene(self.thumbnail_scene)
+        
+        # 縮圖時間滑桿
+        self.thumbnail_slider = QSlider(Qt.Horizontal)
+        self.thumbnail_slider.setRange(0, 100)
+        self.thumbnail_slider.setValue(0)
+        self.thumbnail_slider.setFixedHeight(20)
+        self.thumbnail_slider.setEnabled(False)
+        self.thumbnail_slider.valueChanged.connect(self.update_thumbnail_preview)
+        
+        # 縮圖時間標籤
+        self.thumbnail_time_label = QLabel("縮圖時間: 0.0 秒 / 總長度未知")
+        self.thumbnail_time_label.setStyleSheet("color: #666; font-size: 12px;")
+        
+        # 立即更新縮圖的按鈕
+        update_thumb_btn = QPushButton("更新縮圖")
+        update_thumb_btn.setFixedHeight(35)
+        update_thumb_btn.setEnabled(False)
+        update_thumb_btn.clicked.connect(self.update_thumbnail_now)
+        
+        thumbnail_layout.addWidget(thumbnail_label)
+        thumbnail_layout.addWidget(self.thumbnail_view)
+        thumbnail_layout.addWidget(self.thumbnail_time_label)
+        thumbnail_layout.addWidget(self.thumbnail_slider)
+        thumbnail_layout.addWidget(update_thumb_btn)
+        thumbnail_frame.setLayout(thumbnail_layout)
+        main_layout.addWidget(thumbnail_frame)
+        
+        # 處理設備 (左) 與 編碼器選擇 (右) 並排
+        device_encoder_layout = QHBoxLayout()
+        device_encoder_layout.setSpacing(10)
+        
+        # ---- 處理設備 (左邊) ----
+        device_frame = QFrame()
+        device_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        device_layout = QVBoxLayout()
+        
+        device_label = QLabel("處理設備:")
+        device_label.setStyleSheet("font-weight: bold;")
+        
+        has_gpu = any(kind != "cpu" for kind, _ in self.processors)
+        
+        # CPU/GPU 勾選框 (沒有偵測到 GPU 時停用)
+        self.cb_cpu_gpu = QCheckBox("使用 GPU 加速" if self._has_cuda() else "使用硬體加速")
+        self.cb_cpu_gpu.setChecked(has_gpu)
+        self.cb_cpu_gpu.setEnabled(has_gpu)
+        
+        # 設備下拉選單：每張 GPU 與 CPU 各一項，直接顯示型號
+        self.device_combo = QComboBox()
+        for kind, name in self.processors:
+            self.device_combo.addItem(name, kind)
+        self.device_combo.setCurrentIndex(0)
+        self.device_combo.setEnabled(has_gpu)
+        self.device_combo.setMinimumHeight(40)
+        self.device_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.device_combo.setMinimumContentsLength(20)
+        self.device_combo.setStyleSheet(COMBO_STYLE)
+        
+        # 讓展開的清單夠寬，長型號不會被截斷
+        fm = self.device_combo.fontMetrics()
+        widest = max(
+            fm.horizontalAdvance(self.device_combo.itemText(i))
+            for i in range(self.device_combo.count())
+        )
+        self.device_combo.view().setMinimumWidth(widest + 60)
+        
+        self.device_combo.currentIndexChanged.connect(self.on_device_selected)
+        self.cb_cpu_gpu.toggled.connect(self.toggle_device_selection)
+        
+        # 標題與勾選框同一行，讓左右兩個下拉選單對齊
+        device_header_layout = QHBoxLayout()
+        device_header_layout.addWidget(device_label)
+        device_header_layout.addWidget(self.cb_cpu_gpu)
+        device_header_layout.addStretch()
+        
+        device_layout.addLayout(device_header_layout)
+        device_layout.addWidget(self.device_combo)
+        device_layout.addStretch()
+        device_frame.setLayout(device_layout)
+        
+        # ---- 編碼器選擇 (右邊) ----
+        encoder_frame = QFrame()
+        encoder_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        encoder_layout = QVBoxLayout()
+        
+        encoder_label = QLabel("編碼器選擇:")
+        encoder_label.setStyleSheet("font-weight: bold;")
+        
+        self.encoder_combo = QComboBox()
+        for opt in EncoderType.get_options():
+            self.encoder_combo.addItem(opt.label, opt.value)
+        self.encoder_combo.setCurrentIndex(3)  # 預設為「跟來源一致」
+        self.encoder_combo.setMinimumHeight(40)
+        self.encoder_combo.setStyleSheet(COMBO_STYLE)
+        
+        encoder_layout.addWidget(encoder_label)
+        encoder_layout.addWidget(self.encoder_combo)
+        encoder_layout.addStretch()
+        encoder_frame.setLayout(encoder_layout)
+        
+        # 左右各佔一半寬度
+        device_encoder_layout.addWidget(device_frame, 1)
+        device_encoder_layout.addWidget(encoder_frame, 1)
+        main_layout.addLayout(device_encoder_layout)
+        
+        # 輸出路徑區塊
+        output_frame = QFrame()
+        output_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        output_layout = QHBoxLayout()
+        
+        output_label = QLabel("輸出位置:")
+        self.output_path_input = QLineEdit(str(OUTPUT_DIR / "clips"))
+        self.output_path_input.setReadOnly(True)
+        browse_output_btn = QPushButton("瀏覽...")
+        browse_output_btn.setFixedWidth(80)
+        browse_output_btn.clicked.connect(self.browse_output_folder)
+        open_output_btn = QPushButton("開啟資料夾")
+        open_output_btn.clicked.connect(self.open_output_folder)
+        
+        output_layout.addWidget(output_label)
+        output_layout.addWidget(self.output_path_input)
+        output_layout.addWidget(browse_output_btn)
+        output_layout.addWidget(open_output_btn)
+        output_frame.setLayout(output_layout)
+        main_layout.addWidget(output_frame)
+        
+        # 剪輯按鈕
+        self.clip_start_btn = QPushButton("▶ 開始剪輯")
+        self.clip_start_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #4CAF50;
+                color: white;
+                font-size: 16px;
+                font-weight: bold;
+                padding: 10px;
+                border-radius: 5px;
+            }
+            QPushButton:hover {
+                background-color: #45a049;
+            }
+            QPushButton:disabled {
+                background-color: #cccccc;
+            }
+        """)
+        self.clip_start_btn.setMinimumHeight(50)
+        self.clip_start_btn.clicked.connect(self.start_clip)
+        
+        # 停止按鈕
+        self.clip_stop_btn = QPushButton("⏹ 停止剪輯")
+        self.clip_stop_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #f44336;
+                color: white;
+                font-size: 14px;
+                padding: 8px;
+                border-radius: 5px;
+            }
+            QPushButton:hover {
+                background-color: #d32f2f;
+            }
+        """)
+        self.clip_stop_btn.setFixedHeight(40)
+        self.clip_stop_btn.clicked.connect(self.stop_clip_action)
+        
+        # 進度條
+        self.clip_progress_bar = QProgressBar()
+        self.clip_progress_bar.setRange(0, 100)
+        self.clip_progress_bar.setValue(0)
+        self.clip_progress_bar.setTextVisible(True)
+        
+        # 狀態標籤
+        self.clip_status_label = QLabel("就緒")
+        self.clip_status_label.setStyleSheet("color: #666;")
+        
+        # 將所有元素放入主布局
+        main_layout.addWidget(self.clip_start_btn)
+        main_layout.addWidget(self.clip_stop_btn)
+        main_layout.addWidget(self.clip_progress_bar)
+        main_layout.addWidget(self.clip_status_label)
+        
+        widget.setLayout(main_layout)
+        
+        # 尚未輸入來源路徑，先停用開始剪輯按鈕 (輸入有效路徑後會自動啟用)
+        self.clip_start_btn.setEnabled(False)
+        
         return widget
     
     def create_settings_tab(self):
@@ -500,12 +1111,35 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel("⚙️ 設定功能\n(開發中...)", alignment=Qt.AlignCenter))
         widget.setLayout(layout)
         return widget
+    
+    def stop_clip_action(self):
+        """停止剪輯"""
+        if self.editor.is_processing():
+            self.editor.stop_clip()
+            self.clip_status_label.setText("正在停止...")
+    
+    def handle_thumbnail_update(self, event):
+        """處理縮圖更新事件"""
+        if isinstance(event, ThumbnailUpdateEvent):
+            thumbnail_data = event.thumbnail_data
+            time_offset = event.time_offset
+            
+            if thumbnail_data:
+                # 轉換為 QImage
+                image = QImage.fromData(thumbnail_data)
+                if not image.isNull():
+                    pixmap = QPixmap.fromImage(image)
+                    self.thumbnail_scene.clear()
+                    self.thumbnail_scene.addPixmap(pixmap.scaled(400, 225, aspectRatioMode=1))
+                    
+                    # 更新時間標籤
+                    total_time = self.time_str_to_seconds(self.end_time_input.text())
+                    self.thumbnail_time_label.setText(f"縮圖時間: {time_offset:.1f} 秒 / 總長度: {total_time:.1f} 秒")
 
 
 def main():
     """主程式入口"""
     # 使用 Qt 自動選擇的原生桌面平台插件（Windows：windows）。
-    # 不在一般桌面程式中預設 offscreen 無視窗模式。
 
     app = QApplication(sys.argv)
     window = MainWindow()
