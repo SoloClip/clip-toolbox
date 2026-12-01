@@ -10,7 +10,12 @@ import os
 import re
 import platform
 import subprocess
+import json
+import math
+import shutil
+import threading
 from pathlib import Path
+from typing import Tuple
 import PyQt5
 
 # 自動設定 Qt 插件路徑（修正 Windows 平台插件找不到的問題）
@@ -36,17 +41,17 @@ sys.path.insert(0, str(APP_ROOT))
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout,
-    QLabel, QProgressDialog, QLineEdit, QPushButton, QComboBox,
+    QLabel, QProgressDialog, QLineEdit, QPushButton, QComboBox, QMessageBox,
     QCheckBox, QHBoxLayout, QFrame, QFileDialog, QProgressBar,
-    QSizePolicy, QScrollArea, QGraphicsView, QGraphicsScene,
+    QSizePolicy, QScrollArea,
     QSlider, QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QSize, QEvent, QRegExp
-from PyQt5.QtGui import QIcon, QPixmap, QImage, QRegExpValidator
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QSize, QTimer, QRectF, QLineF
+from PyQt5.QtGui import QIcon, QPixmap, QImage, QPainter, QColor, QPen
 
 from src.services.installer import ToolInstaller
 from src.services.downloader import VideoDownloader, QualityOption, QUALITY_OPTIONS
-from src.services.editor import VideoEditor, EncoderType, ProcessingDevice
+from src.services.editor import VideoEditor, EncoderType, ProcessingDevice, get_gpu_vendor
 
 
 # 下拉選單樣式：選項反白改成「淺藍底 + 深色字」，不會再出現白字看不到的問題
@@ -115,7 +120,7 @@ def _classify_gpu(name: str) -> str:
 def detect_processors():
     """
     偵測本機所有 GPU 與 CPU。
-    回傳 [(kind, 顯示名稱), ...]，順序：獨顯 → 內顯 → CPU。
+    回傳 [(kind, 顯示名稱, NVIDIA UUID 或 None), ...]，順序：獨顯 → 內顯 → CPU。
     kind 為 "discrete_gpu" / "integrated_gpu" / "cpu"。
     """
     gpu_names = []
@@ -134,9 +139,17 @@ def detect_processors():
         ])
         cpu_name = out.strip()
 
-    # 備援：用 nvidia-smi 取得 NVIDIA 顯卡型號
-    if not gpu_names:
-        out = _run_command(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"])
+    # NVIDIA 顯卡另取得 UUID；不同卡即使型號相同，也能精確傳給 NVENC。
+    nvidia_adapters = []
+    out = _run_command(["nvidia-smi", "--query-gpu=index,name,uuid", "--format=csv,noheader,nounits"], timeout=5)
+    for line in out.splitlines():
+        fields = [field.strip() for field in line.split(",", 2)]
+        if len(fields) == 3 and fields[0].isdigit() and fields[2].startswith("GPU-"):
+            nvidia_adapters.append(tuple(fields))
+    if nvidia_adapters:
+        gpu_names = [name for name in gpu_names if get_gpu_vendor(name) != "nvidia"]
+    elif not gpu_names:
+        out = _run_command(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], timeout=5)
         gpu_names = [line.strip() for line in out.splitlines() if line.strip()]
 
     if not cpu_name:
@@ -148,43 +161,353 @@ def detect_processors():
         if not any(k in g.lower() for k in _VIRTUAL_GPU_KEYWORDS)
     ]
 
-    gpus = [(_classify_gpu(name), name) for name in gpu_names]
+    gpus = [(_classify_gpu(name), f"GPU: {name}", None) for name in gpu_names]
+    for index, name, uuid in sorted(nvidia_adapters, key=lambda item: int(item[0])):
+        suffix = f"（NVIDIA 索引 {index}）" if len(nvidia_adapters) > 1 else ""
+        gpus.append(("discrete_gpu", f"GPU: {name}{suffix}", uuid))
     gpus.sort(key=lambda item: 0 if item[0] == "discrete_gpu" else 1)
 
-    processors = [(kind, f"GPU: {name}") for kind, name in gpus]
-    processors.append(("cpu", f"CPU: {cpu_name}"))
+    processors = gpus
+    processors.append(("cpu", f"CPU: {cpu_name}", None))
     return processors
 
 
-class ThumbnailUpdateEvent(QEvent):
-    """縮圖更新事件"""
-    # 定義自訂事件類型
-    EventType = QEvent.registerEventType()
-    
-    def __init__(self, thumbnail_data: bytes, time_offset: float):
-        super().__init__(ThumbnailUpdateEvent.EventType)
-        self.thumbnail_data = thumbnail_data
-        self.time_offset = time_offset
+def format_video_time(seconds: float, milliseconds: bool = True) -> str:
+    """將秒數格式化為 HH:MM:SS.mmm（支援超過 24 小時的影片）。"""
+    total_ms = max(0, round(seconds * 1000))
+    total_seconds, ms = divmod(total_ms, 1000)
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    basic = f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{basic}.{ms:03d}" if milliseconds else basic
 
 
-class ThumbnailView(QGraphicsView):
-    """處理縮圖更新事件的 QGraphicsView"""
-    
+def _media_command(args, timeout=12):
+    """背景執行 FFmpeg/FFprobe；Windows 不跳出命令列視窗。"""
+    return subprocess.run(
+        [str(arg) for arg in args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+
+
+def get_video_duration(ffmpeg_path, video_path: Path) -> float:
+    """優先使用同一套 FFmpeg 的 ffprobe，沒有時從 FFmpeg 讀取時長。"""
+    ffmpeg = str(ffmpeg_path or "ffmpeg")
+    binary = Path(shutil.which(ffmpeg) or ffmpeg)
+    sibling = binary.with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+    ffprobe = str(sibling) if sibling.is_file() else shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            result = _media_command([
+                ffprobe, "-v", "error", "-select_streams", "V:0",
+                "-show_entries", "format=duration:stream=codec_type,duration",
+                "-of", "json", str(video_path),
+            ])
+            if result.returncode == 0:
+                info = json.loads(result.stdout)
+                streams = info.get("streams", [])
+                if not streams:
+                    raise ValueError("檔案沒有可用的影片軌道")
+                candidates = [info.get("format", {}).get("duration")]
+                candidates.extend(stream.get("duration") for stream in streams)
+                for raw in candidates:
+                    try:
+                        duration = float(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(duration) and duration > 0:
+                        return duration
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            pass
+    # 部分 FFmpeg 發行包只有 ffmpeg，未另外附上 ffprobe。
+    result = _media_command([ffmpeg, "-hide_banner", "-i", str(video_path)])
+    text = result.stderr.decode("utf-8", errors="replace")
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    if match and re.search(r"Stream[^\r\n]*:\s*Video:", text):
+        hours, minutes, seconds = map(float, match.groups())
+        duration = hours * 3600 + minutes * 60 + seconds
+        if math.isfinite(duration) and duration > 0:
+            return duration
+    raise ValueError("無法讀取影片總長度，請確認影片格式及 FFmpeg 是否已安裝")
+
+
+# FFmpeg 與 Qt 共用固定的 RGB24 影格規格，不需要 Qt 的 JPEG 或 PNG 解碼插件。
+PREVIEW_WIDTH = 640
+PREVIEW_HEIGHT = 360
+PREVIEW_STRIDE = PREVIEW_WIDTH * 3
+PREVIEW_FRAME_BYTES = PREVIEW_STRIDE * PREVIEW_HEIGHT
+
+
+def preview_image_from_rgb(data: bytes) -> QImage:
+    """直接建立 RGB888 QImage，並複製資料以確保 bytes 生命週期安全。"""
+    if len(data) != PREVIEW_FRAME_BYTES:
+        return QImage()
+    return QImage(data, PREVIEW_WIDTH, PREVIEW_HEIGHT,
+                  PREVIEW_STRIDE, QImage.Format_RGB888).copy()
+
+
+def extract_video_thumbnail(ffmpeg_path, video_path: Path, time_offset: float,
+                            duration: float):
+    """擷取單一 RGB24 影格；使用軟體解碼，與剪輯編碼設備互不影響。"""
+    # EOF 本身沒有影格；尾端改取靠近終點的最後一個可用畫面。
+    requested = max(0.0, min(time_offset, duration))
+    seek = min(requested, max(0.0, duration - min(0.08, duration / 2)))
+    candidates = [seek]
+    if requested >= duration - 0.5:
+        candidates += [max(0.0, seek - 0.4), max(0.0, seek - 1.0)]
+    # 先依比例縮放，再以黑邊補齊固定尺寸。直式、橫式影片都不會被拉伸。
+    video_filter = (
+        f"scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:force_original_aspect_ratio=decrease,"
+        f"format=rgb24,pad={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
+    )
+    last_error = ""
+    for position in dict.fromkeys(candidates):
+        result = _media_command([
+            ffmpeg_path or "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-nostdin", "-hwaccel", "none", "-ss", f"{position:.6f}", "-i", str(video_path),
+            "-map", "0:V:0", "-an", "-sn", "-dn", "-frames:v", "1",
+            "-filter_threads", "1", "-vf", video_filter,
+            "-c:v", "rawvideo", "-threads", "1", "-pix_fmt", "rgb24",
+            "-f", "rawvideo", "pipe:1",
+        ], timeout=8)
+        if result.returncode == 0 and len(result.stdout) == PREVIEW_FRAME_BYTES:
+            return result.stdout, position
+        # 只接受完整的一張影格；保留真正的 FFmpeg 錯誤以供排查。
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        last_error = stderr or (
+            f"FFmpeg exit={result.returncode}；RGB 影格長度 {len(result.stdout)} / {PREVIEW_FRAME_BYTES} bytes"
+        )
+    if last_error:
+        print(f"[縮圖] {video_path} @ {requested:.3f}s: {last_error}", flush=True)
+    return b"", seek
+
+
+class ThumbnailPreview(QLabel):
+    """縮放視窗時保留縮圖比例；所有繪圖均在 GUI 執行緒進行。"""
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._main_window = None
-    
-    def set_main_window(self, main_window):
-        """設定主視窗引用，用於事件轉發"""
-        self._main_window = main_window
-    
-    def event(self, event):
-        """處理事件"""
-        if isinstance(event, ThumbnailUpdateEvent) and self._main_window:
-            # 轉發事件給主視窗處理
-            self._main_window.handle_thumbnail_update(event)
-            return True
-        return super().event(event)
+        self._frame = QPixmap()
+        self.setAlignment(Qt.AlignCenter)
+        self.setFixedHeight(200)
+        self.setMinimumWidth(220)
+        self.setMaximumWidth(640)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setStyleSheet("background-color: #18212c; color: #dce7f2; border-radius: 6px;")
+        self.reset("請選擇影片")
+
+    def reset(self, message: str):
+        self._frame = QPixmap()
+        self.clear()
+        self.setText(message)
+
+    def set_frame(self, image: QImage):
+        self._frame = QPixmap.fromImage(image)
+        self._scale_frame()
+
+    def _scale_frame(self):
+        if not self._frame.isNull():
+            self.setPixmap(self._frame.scaled(
+                self.contentsRect().size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+            ))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._scale_frame()
+
+
+class TimelineSlider(QWidget):
+    """雙把手剪輯範圍；拖曳、點擊與鍵盤微調皆會更新預覽。"""
+
+    TIME_POS_CHANGED = pyqtSignal(float, float)
+    THUMBNAIL_REQUESTED = pyqtSignal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._duration = 0.0
+        self._start_time = 0.0
+        self._end_time = 0.0
+        self._active_handle = "start"
+        self._dragging = False
+        self._drag_offset = 0.0
+        self.setFixedHeight(84)
+        self.setMinimumWidth(220)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setMouseTracking(True)
+        self.setAccessibleName("影片剪輯時間軸")
+        self.setToolTip("拖曳左、右把手；↑/↓ 選擇頭尾，←/→ 微調 0.1 秒（Shift：1 秒，Ctrl：0.001 秒）")
+        self.setEnabled(False)
+
+    def set_duration(self, duration: float):
+        if self._dragging:
+            self.releaseMouse()
+        self._dragging = False
+        self._drag_offset = 0.0
+        self._duration = max(0.0, duration)
+        self._start_time = 0.0
+        self._end_time = self._duration
+        self._active_handle = "start"
+        self.setEnabled(self._duration > 0)
+        self.TIME_POS_CHANGED.emit(self._start_time, self._end_time)
+        self.update()
+
+    def get_times(self) -> Tuple[float, float]:
+        return self._start_time, self._end_time
+
+    def _track(self) -> QRectF:
+        return QRectF(15.0, 27.0, max(1.0, self.width() - 30.0), 37.0)
+
+    def _time_to_x(self, seconds: float) -> float:
+        track = self._track()
+        if self._duration <= 0:
+            return track.left()
+        return track.left() + track.width() * seconds / self._duration
+
+    def _x_to_time(self, x: float) -> float:
+        track = self._track()
+        return max(0.0, min(self._duration,
+                           (x - track.left()) / track.width() * self._duration))
+
+    def _handle_rect(self, handle: str) -> QRectF:
+        track = self._track()
+        # 左把手向左突出，右把手向右突出，即使選取範圍甚短也能分開操作。
+        x = self._time_to_x(self._start_time if handle == "start" else self._end_time)
+        return QRectF(x - 12 if handle == "start" else x, track.top() - 4,
+                      12, track.height() + 8)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        track = self._track()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#344456" if self.isEnabled() else "#aeb9c4"))
+        p.drawRoundedRect(track, 5, 5)
+        if self._duration <= 0:
+            p.setPen(QColor("#ffffff"))
+            p.drawText(track, Qt.AlignCenter, "選擇影片後即可拖曳剪輯範圍")
+            p.end()
+            return
+
+        start_x = self._time_to_x(self._start_time)
+        end_x = self._time_to_x(self._end_time)
+        p.setBrush(QColor("#2583c8"))
+        p.drawRect(QRectF(start_x, track.top(), max(0.0, end_x - start_x), track.height()))
+        # 刻度依視窗寬度調整，短影片額外顯示小數秒。
+        count = max(2, min(8, int(track.width() // 108)))
+        for i in range(count + 1):
+            t = self._duration * i / count
+            x = self._time_to_x(t)
+            p.setPen(QPen(QColor("#7891a6"), 1))
+            p.drawLine(QLineF(x, track.bottom(), x, track.bottom() + 5))
+            p.setPen(QColor("#4b5563"))
+            if self._duration < 10:
+                label = f"{t:.1f}s"
+            else:
+                label = format_video_time(t, False)
+            w = min(100.0, track.width() / count)
+            label_x = min(max(0.0, x - w / 2), self.width() - w)
+            p.drawText(QRectF(label_x, 0, w, 23), Qt.AlignCenter, label)
+
+        # 兩端把手、可見的拖曳握把與選取輪廓。
+        p.setPen(QPen(QColor("#8ddcff"), 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(QRectF(start_x, track.top(), max(0.0, end_x - start_x), track.height()))
+        for handle in ("start", "end"):
+            rect = self._handle_rect(handle)
+            active = handle == self._active_handle
+            p.setPen(QPen(QColor("#0b508e"), 1))
+            p.setBrush(QColor("#b4ebff" if active else "#f2f8ff"))
+            p.drawRoundedRect(rect, 3, 3)
+            p.setPen(QPen(QColor("#28516c"), 1.4))
+            for offset in (-2.0, 2.0):
+                x = rect.center().x() + offset
+                p.drawLine(QLineF(x, rect.center().y() - 7, x, rect.center().y() + 7))
+        p.end()
+
+    def _selected_time(self) -> float:
+        return self._start_time if self._active_handle == "start" else self._end_time
+
+    def _move_active_handle(self, seconds: float):
+        # 保證開始 < 結束；超短影片亦可完整選取。
+        minimum_span = min(0.001, self._duration)
+        # 毫秒精度，並允許精確使用影片終點。
+        if seconds < self._duration:
+            seconds = round(seconds, 3)
+        if self._active_handle == "start":
+            self._start_time = max(0.0, min(seconds, self._end_time - minimum_span))
+        else:
+            self._end_time = min(self._duration, max(seconds, self._start_time + minimum_span))
+        self.TIME_POS_CHANGED.emit(self._start_time, self._end_time)
+        self.THUMBNAIL_REQUESTED.emit(self._selected_time())
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton or self._duration <= 0:
+            return super().mousePressEvent(event)
+        x = event.localPos().x()
+        if not self._track().adjusted(-15, -6, 15, 6).contains(event.localPos()):
+            return super().mousePressEvent(event)
+        self.setFocus(Qt.MouseFocusReason)
+        sx = self._time_to_x(self._start_time)
+        ex = self._time_to_x(self._end_time)
+        left = self._handle_rect("start").contains(event.localPos())
+        right = self._handle_rect("end").contains(event.localPos())
+        if left and not right:
+            self._active_handle = "start"
+        elif right and not left:
+            self._active_handle = "end"
+        else:
+            self._active_handle = "start" if abs(x - sx) <= abs(x - ex) else "end"
+        anchor = sx if self._active_handle == "start" else ex
+        self._dragging = True
+        self._drag_offset = x - anchor if left or right else 0.0
+        self.setCursor(Qt.SizeHorCursor)
+        self.grabMouse()
+        if left or right:
+            self.THUMBNAIL_REQUESTED.emit(self._selected_time())
+            self.update()
+        else:
+            self._move_active_handle(self._x_to_time(x))
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self._move_active_handle(self._x_to_time(event.localPos().x() - self._drag_offset))
+            event.accept()
+        else:
+            near = any(self._handle_rect(h).contains(event.localPos()) for h in ("start", "end"))
+            self.setCursor(Qt.SizeHorCursor if near else Qt.ArrowCursor)
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._dragging:
+            self._move_active_handle(self._x_to_time(event.localPos().x() - self._drag_offset))
+            self._dragging = False
+            self.releaseMouse()
+            self.update()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if self._duration > 0 and event.key() in (Qt.Key_Up, Qt.Key_Down):
+            self._active_handle = "start" if event.key() == Qt.Key_Up else "end"
+            self.THUMBNAIL_REQUESTED.emit(self._selected_time())
+            self.update()
+            event.accept()
+        elif self._duration > 0 and event.key() in (Qt.Key_Left, Qt.Key_Right):
+            step = 1.0 if event.modifiers() & Qt.ShiftModifier else (
+                0.001 if event.modifiers() & Qt.ControlModifier else 0.1
+            )
+            self._move_active_handle(self._selected_time() + (step if event.key() == Qt.Key_Right else -step))
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -193,6 +516,8 @@ class MainWindow(QMainWindow):
     # 工作執行緒只發送訊號，不直接操作 Qt 介面。
     download_progress_signal = pyqtSignal(float, str, str)
     clip_progress_signal = pyqtSignal(float, str, str)
+    media_ready_signal = pyqtSignal(object)
+    thumbnail_ready_signal = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
@@ -233,6 +558,27 @@ class MainWindow(QMainWindow):
         # 偵測所有 GPU / CPU 型號（供「處理設備」下拉選單使用）
         self.processors = detect_processors()
         
+        # 影片預覽：讀取長度及影格均在背景執行，Qt 介面只在主執行緒更新。
+        self._source_generation = 0
+        self._media_path = None
+        self._media_duration = 0.0
+        self._clip_running = False
+        self._preview_pending = None
+        self._preview_active = None
+        self._preview_last = None
+        self._preview_target_time = None
+        self._preview_frame_time = None
+        self._source_timer = QTimer(self)
+        self._source_timer.setSingleShot(True)
+        self._source_timer.setInterval(250)
+        self._source_timer.timeout.connect(self._load_video_duration)
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(65)
+        self._preview_timer.timeout.connect(self._start_thumbnail_worker)
+        self.media_ready_signal.connect(self._on_video_duration_ready, Qt.QueuedConnection)
+        self.thumbnail_ready_signal.connect(self._on_thumbnail_ready, Qt.QueuedConnection)
+
         # 建立 UI
         self.setup_ui()
         
@@ -298,9 +644,13 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'clip_status_label') and self.clip_status_label:
             self.clip_status_label.setText(f"{message} {detail}" if detail else message)
         
-        if message in ("完成", "失敗", "取消"):
+        if (message in ("完成", "失敗", "取消", "已取消")
+                or message.startswith(("剪輯完成", "剪輯失敗", "無法啟動剪輯"))):
+            self._clip_running = False
             if hasattr(self, 'clip_start_btn'):
-                self.clip_start_btn.setEnabled(True)
+                self._set_clip_available()
+        if message.startswith("剪輯失敗：GPU"):
+            QMessageBox.warning(self, "GPU 不支援或無法編碼", detail)
     
     def show_download_dialog(self, title: str, download_func):
         """顯示下載進度對話框"""
@@ -510,7 +860,7 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(advanced_frame)
         
         # 下載按鈕
-        self.download_btn = QPushButton("▶ 下載影片")
+        self.download_btn = QPushButton("開始下載")
         self.download_btn.setStyleSheet("""
             QPushButton {
                 background-color: #2196F3;
@@ -544,7 +894,7 @@ class MainWindow(QMainWindow):
         self.download_progress_label.setStyleSheet("color: #666;")
         
         # 停止按鈕
-        self.stop_btn = QPushButton("⏹ 停止下載")
+        self.stop_btn = QPushButton("停止下載")
         self.stop_btn.setStyleSheet("""
             QPushButton {
                 background-color: #f44336;
@@ -576,17 +926,6 @@ class MainWindow(QMainWindow):
         clipboard = QApplication.clipboard()
         if clipboard.mimeData().hasText():
             self.url_input.setText(clipboard.text())
-    
-    def time_str_to_seconds(self, time_str: str) -> float:
-        """將 hh:mm:ss 格式時間轉為秒數"""
-        try:
-            parts = time_str.strip().split(":")
-            if len(parts) == 3:
-                hours, minutes, seconds = map(float, parts)
-                return hours * 3600 + minutes * 60 + seconds
-            return 0.0
-        except (ValueError, AttributeError):
-            return 0.0
     
     def browse_location(self):
         """瀏覽下載位置"""
@@ -669,15 +1008,171 @@ class MainWindow(QMainWindow):
         text = self.source_input.text().strip().strip('"')
         return Path(text) if text else None
     
+    def _set_clip_available(self):
+        """需確認已完成影片長度讀取、來源未變更且剪輯尚未執行。"""
+        ready = self._media_duration > 0 and self._media_path == self.get_source_path()
+        self.clip_start_btn.setEnabled(ready and not self._clip_running)
+
     def on_source_changed(self, _text: str):
-        """來源路徑變更：路徑是有效檔案才啟用「開始剪輯」"""
-        source_path = self.get_source_path()
-        is_valid = bool(source_path and source_path.is_file())
-        
-        # 剪輯進行中不要被輸入框改動重新啟用按鈕
-        if not self.editor.is_processing():
-            self.clip_start_btn.setEnabled(is_valid)
-    
+        """輸入來源變更時清空舊影格及時間軸，非同步讀取新影片。"""
+        self._source_generation += 1
+        self._media_path = None
+        self._media_duration = 0.0
+        self._source_timer.stop()
+        self._preview_timer.stop()
+        self._preview_pending = None
+        self._preview_last = None
+        self._preview_frame_time = None
+        self._preview_target_time = None
+        self.timeline.set_duration(0.0)
+        self.thumbnail_view.reset("請選擇影片")
+        self.thumbnail_time_label.setText("預覽時間：—")
+        self._set_clip_available()
+        path = self.get_source_path()
+        try:
+            valid = bool(path and path.is_file())
+        except OSError:
+            valid = False
+        if valid:
+            self.thumbnail_view.reset("正在讀取影片資訊…")
+            if not self._clip_running:
+                self.clip_status_label.setText("正在讀取影片總長度…")
+            self._source_timer.start()
+        elif not self._clip_running:
+            self.clip_status_label.setText("請選擇有效的影片檔案" if path else "請選擇來源影片")
+
+    def _load_video_duration(self):
+        generation = self._source_generation
+        path = self.get_source_path()
+        if path is None:
+            return
+        ffmpeg = self.installer.get_ffmpeg_path()
+
+        def worker():
+            try:
+                duration = get_video_duration(ffmpeg, path)
+                result = (generation, path, duration, "")
+            except Exception as exc:
+                result = (generation, path, 0.0, str(exc))
+            try:
+                self.media_ready_signal.emit(result)
+            except RuntimeError:
+                pass  # 視窗已經關閉
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(object)
+    def _on_video_duration_ready(self, result):
+        generation, path, duration, error = result
+        if generation != self._source_generation or path != self.get_source_path():
+            return
+        if duration <= 0:
+            self.thumbnail_view.reset("無法載入影片")
+            self.thumbnail_time_label.setText("預覽時間：—")
+            if not self._clip_running:
+                self.clip_status_label.setText(f"⚠ {error or '無法讀取影片'}")
+            return
+        self._media_path = path
+        self._media_duration = duration
+        self.timeline.set_duration(duration)
+        self.thumbnail_view.reset("正在擷取第一個畫面…")
+        if not self._clip_running:
+            self.clip_status_label.setText("就緒：請拖曳時間軸頭尾")
+        self._set_clip_available()
+        self._queue_thumbnail(0.0)
+
+    @pyqtSlot(float, float)
+    def _on_timeline_changed(self, start: float, end: float):
+        self.trim_start_label.setText(f"開始  {format_video_time(start)}")
+        self.trim_end_label.setText(f"結束  {format_video_time(end)}")
+        self.trim_length_label.setText(f"剪輯長度  {format_video_time(max(0.0, end - start))}")
+        self.trim_duration_label.setText(f"影片總長度  {format_video_time(self._media_duration)}")
+
+    def _show_preview_time(self, error: str = ""):
+        target = self._preview_target_time
+        frame = self._preview_frame_time
+        if target is None:
+            self.thumbnail_time_label.setText("預覽時間：—")
+        elif error:
+            self.thumbnail_time_label.setText(f"預覽 {format_video_time(target)}：{error}")
+        elif frame is None:
+            self.thumbnail_time_label.setText(f"正在載入 {format_video_time(target)} …")
+        elif self._preview_active is not None or self._preview_pending is not None:
+            self.thumbnail_time_label.setText(
+                f"目前畫面 {format_video_time(frame)} ｜ 正在預覽 {format_video_time(target)} …"
+            )
+        else:
+            self.thumbnail_time_label.setText(f"預覽位置 {format_video_time(target)} ｜ 畫面位置 {format_video_time(frame)}")
+
+    @pyqtSlot(float)
+    def _queue_thumbnail(self, time_offset: float):
+        """移動中更新最新目標；同時最多啟動一個縮圖工作，不累積過時請求。"""
+        if self._media_path is None or self._media_duration <= 0:
+            return
+        time_offset = max(0.0, min(time_offset, self._media_duration))
+        request = (self._source_generation, self._media_path,
+                   time_offset, self._media_duration)
+        self._preview_target_time = time_offset
+        if request == self._preview_active:
+            self._preview_pending = None
+        elif request == self._preview_last and self._preview_active is None:
+            self._preview_pending = None
+        else:
+            self._preview_pending = request
+        self._show_preview_time()
+        if (self._preview_pending is not None and self._preview_active is None
+                and not self._preview_timer.isActive()):
+            self._preview_timer.start()
+
+    def _start_thumbnail_worker(self):
+        if self._preview_active is not None or self._preview_pending is None:
+            return
+        request = self._preview_pending
+        self._preview_pending = None
+        generation, path, time_offset, duration = request
+        if generation != self._source_generation:
+            return
+        self._preview_active = request
+        ffmpeg = self.installer.get_ffmpeg_path()
+
+        def worker():
+            try:
+                data, actual_time = extract_video_thumbnail(ffmpeg, path, time_offset, duration)
+                result = (request, data, actual_time, "" if data else "找不到此位置的影片畫面")
+            except Exception as exc:
+                print(f"[縮圖] {path} @ {time_offset:.3f}s: {exc}", flush=True)
+                result = (request, b"", time_offset, str(exc))
+            try:
+                self.thumbnail_ready_signal.emit(result)
+            except RuntimeError:
+                pass  # 視窗已經關閉
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(object)
+    def _on_thumbnail_ready(self, result):
+        request, data, actual_time, error = result
+        if request != self._preview_active:
+            return
+        self._preview_active = None
+        if request[0] == self._source_generation:
+            image = preview_image_from_rgb(data)
+            if not image.isNull():
+                self.thumbnail_view.set_frame(image)
+                self._preview_frame_time = actual_time
+                self._preview_last = request
+                if self._preview_pending == request:
+                    self._preview_pending = None
+            else:
+                error = error or "RGB 影格資料不完整"
+                if data:
+                    print(f"[縮圖] RGB 資料長度 {len(data)} / {PREVIEW_FRAME_BYTES} bytes", flush=True)
+                if self._preview_frame_time is None and self._preview_pending is None:
+                    self.thumbnail_view.reset("無法擷取影片縮圖")
+            self._show_preview_time(error if self._preview_pending is None else "")
+        if self._preview_pending is not None:
+            self._preview_timer.start()
+
     def _has_cuda(self) -> bool:
         """檢查是否具有 CUDA 支持"""
         try:
@@ -689,67 +1184,6 @@ class MainWindow(QMainWindow):
             return result.returncode == 0
         except:
             return False
-    
-    def toggle_device_selection(self):
-        """切換設備選擇模式"""
-        is_gpu_enabled = self.cb_cpu_gpu.isChecked()
-        self.device_combo.setEnabled(is_gpu_enabled)
-        
-        if is_gpu_enabled:
-            # 回到清單第一項 (優先是獨顯)
-            self.device_combo.setCurrentIndex(0)
-        else:
-            # 不使用 GPU，切換到 CPU 那一項
-            cpu_index = self.device_combo.findData("cpu")
-            if cpu_index >= 0:
-                self.device_combo.setCurrentIndex(cpu_index)
-            self.editor.set_device("cpu")
-    
-    def on_device_selected(self):
-        """設備選擇變更"""
-        selected_device = self.device_combo.currentData()
-        self.editor.set_device(selected_device)
-        
-        # 如果選擇的是 NVIDIA 獨顯，檢查 CUDA 可用性
-        if (
-            selected_device == "discrete_gpu"
-            and "nvidia" in self.device_combo.currentText().lower()
-            and not self._has_cuda()
-        ):
-            print("⚠ 注意：未偵測到 NVIDIA 驅動 (nvidia-smi)，獨顯編碼可能不可用")
-    
-    def update_thumbnail_now(self):
-        """立即更新縮圖"""
-        source_path = self.get_source_path()
-        if not source_path or not source_path.is_file():
-            return
-        
-        time_offset = self.time_str_to_seconds(self.start_time_input.text())
-        
-        # 取得縮圖
-        self._update_thumbnail_async(source_path, time_offset)
-    
-    def update_thumbnail_preview(self, value: int):
-        """縮圖滑桿預覽更新"""
-        # 這裡可以根據滑桿值動態更新縮圖
-        pass
-    
-    def _update_thumbnail_async(self, video_path: Path, time_offset: float):
-        """非同步取得縮圖"""
-        import threading
-        
-        def worker():
-            thumbnail_data = self.editor.get_thumbnail(video_path, time_offset)
-            if thumbnail_data:
-                # 在 GUI 執行緒中更新
-                from PyQt5.QtWidgets import QApplication
-                QApplication.postEvent(
-                    self.thumbnail_view,
-                    ThumbnailUpdateEvent(thumbnail_data, time_offset)
-                )
-        
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
     
     def browse_output_folder(self):
         """瀏覽輸出資料夾"""
@@ -784,9 +1218,7 @@ class MainWindow(QMainWindow):
             self.source_input.setText(str(video_path))
             self.source_input.setCursorPosition(0)
             
-            # 更新編輯器來源
-            self.editor.set_source_file(video_path)
-            
+            # 媒體資訊會由來源輸入框變更事件讀取，剪輯器在開始剪輯時再設定來源。
             # 新增影片到下載列表
             self.editor.add_downloaded_video(video_path)
     
@@ -812,17 +1244,46 @@ class MainWindow(QMainWindow):
             self.clip_status_label.setText("⚠ 來源檔案不存在")
             return
         
+        if self._media_path != source_path or self._media_duration <= 0:
+            self.clip_status_label.setText("⚠ 請等待影片資訊讀取完成")
+            return
+        if self._clip_running or self.editor.is_processing():
+            return
+        start_time, end_time = self.timeline.get_times()
+        if not (0 <= start_time < end_time <= self._media_duration):
+            self.clip_status_label.setText("⚠ 請選擇有效的剪輯範圍")
+            return
+
         # 設定剪輯參數
         self.editor.set_source_file(source_path)
         self.editor.set_encoder(self.encoder_combo.currentData())
         
-        # 取得設備
+        # 以下拉選單選中的實際設備為唯一依據，剪輯不自動更換 GPU 或 CPU。
         device = self.device_combo.currentData()
-        self.editor.set_device(device)
-        
+        name = self.device_combo.currentText()
+        gpu_uuid = self.device_combo.currentData(Qt.UserRole + 1)
+        if device not in ("cpu", "discrete_gpu", "integrated_gpu"):
+            detail = "請先選擇處理設備（GPU 或 CPU）。"
+            self.clip_status_label.setText(detail)
+            QMessageBox.warning(self, "未選擇處理設備", detail)
+            return
+        if device != "cpu":
+            # NVIDIA UUID 可精確指定顯示卡。其他同廠牌多張卡若無法辨識
+            # 實際硬體索引，寧可提示未支援，也不要偷偷挑選另一張顯示卡。
+            vendor = get_gpu_vendor(name)
+            same_vendor = sum(1 for i in range(self.device_combo.count())
+                              if self.device_combo.itemData(i) != "cpu"
+                              and get_gpu_vendor(self.device_combo.itemText(i)) == vendor)
+            if same_vendor > 1 and not gpu_uuid:
+                detail = f"無法使用 {name} 輸出，請選擇其他 GPU 或使用 CPU。"
+                self.clip_status_label.setText(detail)
+                QMessageBox.warning(self, "GPU 不支援", detail)
+                return
+        self.editor.set_device(device, name, gpu_uuid if device != "cpu" else None)
+
         # 設定時間
-        self.editor.config.start_time = self.time_str_to_seconds(self.start_time_input.text())
-        self.editor.config.end_time = self.time_str_to_seconds(self.end_time_input.text())
+        self.editor.config.start_time = start_time
+        self.editor.config.end_time = end_time
         
         # 設定輸出路徑
         output_path = Path(self.output_path_input.text())
@@ -831,14 +1292,22 @@ class MainWindow(QMainWindow):
         self.editor.set_output_path(output_path / output_filename)
         
         # 停用按鈕
+        self._clip_running = True
         self.clip_start_btn.setEnabled(False)
-        self.clip_status_label.setText("正在剪輯...")
+        self.clip_status_label.setText("正在輸出...")
         
         # 開始剪輯
-        success = self.editor.start_clip()
+        try:
+            success = self.editor.start_clip()
+        except Exception as exc:
+            self._clip_running = False
+            self.clip_status_label.setText(f"❌ 啟動失敗：{exc}")
+            self._set_clip_available()
+            return
         if not success:
-            self.clip_status_label.setText("❌ 剪輯啟動失敗")
-            self.clip_start_btn.setEnabled(True)
+            self._clip_running = False
+            self.clip_status_label.setText("❌ 啟動失敗")
+            self._set_clip_available()
     
     def create_edit_tab(self):
         """建立剪輯影片分頁"""
@@ -852,7 +1321,7 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(title)
         
         # 說明文字
-        desc = QLabel("選擇來源影片，設定剪輯時間與參數，開始剪輯")
+        desc = QLabel("選擇來源影片，拖曳時間軸頭尾，預覽並剪輯選取區段")
         desc.setStyleSheet("color: #666;")
         desc.setWordWrap(True)
         main_layout.addWidget(desc)
@@ -868,7 +1337,6 @@ class MainWindow(QMainWindow):
         self.source_input.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.source_input.setMinimumHeight(40)
         self.source_input.setStyleSheet("font-size: 14px; padding: 5px;")
-        self.source_input.textChanged.connect(self.on_source_changed)
         
         browse_btn = QPushButton("瀏覽...")
         browse_btn.setFixedWidth(80)
@@ -880,71 +1348,58 @@ class MainWindow(QMainWindow):
         source_frame.setLayout(source_layout)
         main_layout.addWidget(source_frame)
         
-        # 時間輸入區塊
-        time_frame = QFrame()
-        time_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
-        time_layout = QFormLayout()
-        
-        # 時間格式驗證RegularExpression: hh:mm:ss
-        time_regex = QRegExp(r"([01]?[0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9])")
-        time_validator = QRegExpValidator(time_regex, None)
-        
-        # 開始時間 (hh:mm:ss 格式)
-        self.start_time_input = QLineEdit("00:00:00")
-        self.start_time_input.setValidator(time_validator)
-        self.start_time_input.setPlaceholderText("hh:mm:ss")
-        
-        # 結束時間 (hh:mm:ss 格式)
-        self.end_time_input = QLineEdit("00:00:10")
-        self.end_time_input.setValidator(time_validator)
-        self.end_time_input.setPlaceholderText("hh:mm:ss")
-        
-        time_layout.addRow("開始時間:", self.start_time_input)
-        time_layout.addRow("結束時間:", self.end_time_input)
-        time_frame.setLayout(time_layout)
-        main_layout.addWidget(time_frame)
-        
-        # 縮圖預覽區塊
+        # 影片預覽與雙把手時間軸
         thumbnail_frame = QFrame()
-        thumbnail_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
-        thumbnail_layout = QVBoxLayout()
-        
-        thumbnail_label = QLabel("影片縮圖預覽:")
-        thumbnail_label.setStyleSheet("font-weight: bold;")
-        
-        # 縮圖顯示區
-        self.thumbnail_view = ThumbnailView()
-        self.thumbnail_view.set_main_window(self)
-        self.thumbnail_view.setFixedSize(400, 225)
-        self.thumbnail_scene = QGraphicsScene()
-        self.thumbnail_view.setScene(self.thumbnail_scene)
-        
-        # 縮圖時間滑桿
-        self.thumbnail_slider = QSlider(Qt.Horizontal)
-        self.thumbnail_slider.setRange(0, 100)
-        self.thumbnail_slider.setValue(0)
-        self.thumbnail_slider.setFixedHeight(20)
-        self.thumbnail_slider.setEnabled(False)
-        self.thumbnail_slider.valueChanged.connect(self.update_thumbnail_preview)
-        
-        # 縮圖時間標籤
-        self.thumbnail_time_label = QLabel("縮圖時間: 0.0 秒 / 總長度未知")
-        self.thumbnail_time_label.setStyleSheet("color: #666; font-size: 12px;")
-        
-        # 立即更新縮圖的按鈕
-        update_thumb_btn = QPushButton("更新縮圖")
-        update_thumb_btn.setFixedHeight(35)
-        update_thumb_btn.setEnabled(False)
-        update_thumb_btn.clicked.connect(self.update_thumbnail_now)
-        
-        thumbnail_layout.addWidget(thumbnail_label)
-        thumbnail_layout.addWidget(self.thumbnail_view)
+        thumbnail_frame.setStyleSheet("QFrame {background-color: #f5f5f5; border-radius: 5px;}")
+        thumbnail_layout = QVBoxLayout(thumbnail_frame)
+        thumbnail_layout.setSpacing(6)
+
+        thumbnail_header = QHBoxLayout()
+        thumbnail_label = QLabel("影片預覽與剪輯範圍")
+        thumbnail_label.setStyleSheet("font-weight: bold; color: #1f2937;")
+        self.trim_duration_label = QLabel("影片總長度  00:00:00.000")
+        self.trim_duration_label.setStyleSheet("color: #4b5563;")
+        thumbnail_header.addWidget(thumbnail_label)
+        thumbnail_header.addStretch()
+        thumbnail_header.addWidget(self.trim_duration_label)
+        thumbnail_layout.addLayout(thumbnail_header)
+
+        self.thumbnail_view = ThumbnailPreview()
+        preview_row = QHBoxLayout()
+        preview_row.addStretch(1)
+        preview_row.addWidget(self.thumbnail_view, 4)
+        preview_row.addStretch(1)
+        thumbnail_layout.addLayout(preview_row)
+        self.thumbnail_time_label = QLabel("預覽時間：—")
+        self.thumbnail_time_label.setAlignment(Qt.AlignCenter)
+        self.thumbnail_time_label.setStyleSheet("color: #526070; font-size: 12px;")
+        self.thumbnail_time_label.setWordWrap(True)
         thumbnail_layout.addWidget(self.thumbnail_time_label)
-        thumbnail_layout.addWidget(self.thumbnail_slider)
-        thumbnail_layout.addWidget(update_thumb_btn)
-        thumbnail_frame.setLayout(thumbnail_layout)
+
+        self.timeline = TimelineSlider()
+        thumbnail_layout.addWidget(self.timeline)
+
+        self.trim_start_label = QLabel("開始  00:00:00.000")
+        self.trim_end_label = QLabel("結束  00:00:00.000")
+        self.trim_length_label = QLabel("剪輯長度  00:00:00.000")
+        for label in (self.trim_start_label, self.trim_end_label, self.trim_length_label):
+            label.setStyleSheet("color: #174b78; font-weight: bold; font-size: 12px;")
+        time_values = QHBoxLayout()
+        time_values.addWidget(self.trim_start_label)
+        time_values.addStretch()
+        time_values.addWidget(self.trim_length_label)
+        time_values.addStretch()
+        time_values.addWidget(self.trim_end_label)
+        thumbnail_layout.addLayout(time_values)
+
+        timeline_hint = QLabel("拖曳左側把手設定開始，右側把手設定結束。藍色為保留區段；← / → 可微調 0.1 秒。")
+        timeline_hint.setStyleSheet("color: #526070; font-size: 12px;")
+        timeline_hint.setWordWrap(True)
+        thumbnail_layout.addWidget(timeline_hint)
         main_layout.addWidget(thumbnail_frame)
-        
+        self.timeline.TIME_POS_CHANGED.connect(self._on_timeline_changed)
+        self.timeline.THUMBNAIL_REQUESTED.connect(self._queue_thumbnail)
+
         # 處理設備 (左) 與 編碼器選擇 (右) 並排
         device_encoder_layout = QHBoxLayout()
         device_encoder_layout.setSpacing(10)
@@ -957,19 +1412,30 @@ class MainWindow(QMainWindow):
         device_label = QLabel("處理設備:")
         device_label.setStyleSheet("font-weight: bold;")
         
-        has_gpu = any(kind != "cpu" for kind, _ in self.processors)
-        
-        # CPU/GPU 勾選框 (沒有偵測到 GPU 時停用)
-        self.cb_cpu_gpu = QCheckBox("使用 GPU 加速" if self._has_cuda() else "使用硬體加速")
-        self.cb_cpu_gpu.setChecked(has_gpu)
-        self.cb_cpu_gpu.setEnabled(has_gpu)
-        
-        # 設備下拉選單：每張 GPU 與 CPU 各一項，直接顯示型號
+        # 設備下拉選單是唯一的設備設定。每次開啟程式先選擇 GPU0；
+        # 只有沒有任何 GPU 時才預設 CPU。選單始終可用，CPU 與 GPU 可直接切換。
         self.device_combo = QComboBox()
-        for kind, name in self.processors:
-            self.device_combo.addItem(name, kind)
-        self.device_combo.setCurrentIndex(0)
-        self.device_combo.setEnabled(has_gpu)
+        gpu_number = 0
+        gpu0_index = -1
+        cpu_index = -1
+        for processor in self.processors:
+            kind, name, *metadata = processor
+            index = self.device_combo.count()
+            if kind == "cpu":
+                if cpu_index < 0:
+                    cpu_index = index
+                label = name
+            else:
+                if gpu_number == 0:
+                    gpu0_index = index
+                model = name.removeprefix("GPU:").strip()
+                label = f"GPU{gpu_number}: {model}"
+                gpu_number += 1
+            self.device_combo.addItem(label, kind)
+            if metadata and metadata[0]:
+                self.device_combo.setItemData(index, metadata[0], Qt.UserRole + 1)
+        self.device_combo.setCurrentIndex(gpu0_index if gpu0_index >= 0 else cpu_index)
+        self.device_combo.setEnabled(True)
         self.device_combo.setMinimumHeight(40)
         self.device_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.device_combo.setMinimumContentsLength(20)
@@ -983,16 +1449,7 @@ class MainWindow(QMainWindow):
         )
         self.device_combo.view().setMinimumWidth(widest + 60)
         
-        self.device_combo.currentIndexChanged.connect(self.on_device_selected)
-        self.cb_cpu_gpu.toggled.connect(self.toggle_device_selection)
-        
-        # 標題與勾選框同一行，讓左右兩個下拉選單對齊
-        device_header_layout = QHBoxLayout()
-        device_header_layout.addWidget(device_label)
-        device_header_layout.addWidget(self.cb_cpu_gpu)
-        device_header_layout.addStretch()
-        
-        device_layout.addLayout(device_header_layout)
+        device_layout.addWidget(device_label)
         device_layout.addWidget(self.device_combo)
         device_layout.addStretch()
         device_frame.setLayout(device_layout)
@@ -1044,7 +1501,7 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(output_frame)
         
         # 剪輯按鈕
-        self.clip_start_btn = QPushButton("▶ 開始剪輯")
+        self.clip_start_btn = QPushButton("開始輸出")
         self.clip_start_btn.setStyleSheet("""
             QPushButton {
                 background-color: #4CAF50;
@@ -1065,7 +1522,7 @@ class MainWindow(QMainWindow):
         self.clip_start_btn.clicked.connect(self.start_clip)
         
         # 停止按鈕
-        self.clip_stop_btn = QPushButton("⏹ 停止剪輯")
+        self.clip_stop_btn = QPushButton("停止輸出")
         self.clip_stop_btn.setStyleSheet("""
             QPushButton {
                 background-color: #f44336;
@@ -1089,6 +1546,7 @@ class MainWindow(QMainWindow):
         
         # 狀態標籤
         self.clip_status_label = QLabel("就緒")
+        self.clip_status_label.setWordWrap(True)
         self.clip_status_label.setStyleSheet("color: #666;")
         
         # 將所有元素放入主布局
@@ -1099,10 +1557,16 @@ class MainWindow(QMainWindow):
         
         widget.setLayout(main_layout)
         
-        # 尚未輸入來源路徑，先停用開始剪輯按鈕 (輸入有效路徑後會自動啟用)
+        # 所有剪輯控制項建立後才連接來源變更事件。
         self.clip_start_btn.setEnabled(False)
-        
-        return widget
+        self.source_input.textChanged.connect(self.on_source_changed)
+
+        # 小螢幕保留可捲動介面，不讓影片縮圖及時間軸被擠出視窗。
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(widget)
+        return scroll
     
     def create_settings_tab(self):
         """建立設定分頁"""
@@ -1118,23 +1582,6 @@ class MainWindow(QMainWindow):
             self.editor.stop_clip()
             self.clip_status_label.setText("正在停止...")
     
-    def handle_thumbnail_update(self, event):
-        """處理縮圖更新事件"""
-        if isinstance(event, ThumbnailUpdateEvent):
-            thumbnail_data = event.thumbnail_data
-            time_offset = event.time_offset
-            
-            if thumbnail_data:
-                # 轉換為 QImage
-                image = QImage.fromData(thumbnail_data)
-                if not image.isNull():
-                    pixmap = QPixmap.fromImage(image)
-                    self.thumbnail_scene.clear()
-                    self.thumbnail_scene.addPixmap(pixmap.scaled(400, 225, aspectRatioMode=1))
-                    
-                    # 更新時間標籤
-                    total_time = self.time_str_to_seconds(self.end_time_input.text())
-                    self.thumbnail_time_label.setText(f"縮圖時間: {time_offset:.1f} 秒 / 總長度: {total_time:.1f} 秒")
 
 
 def main():

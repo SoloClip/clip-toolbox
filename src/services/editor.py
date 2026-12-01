@@ -10,10 +10,29 @@ import subprocess
 import threading
 import re
 import json
+import math
+import shutil
+from collections import deque
 from pathlib import Path
 from typing import Callable, Optional, Dict, Any, List, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
+
+
+def get_gpu_vendor(name: str) -> str:
+    """依所選顯示卡名稱判斷其硬體編碼後端，避免把 AMD / Intel Arc 當作 NVIDIA。"""
+    value = (name or "").lower()
+    if any(x in value for x in ("nvidia", "geforce", "quadro", "rtx", "gtx")):
+        return "nvidia"
+    if "intel" in value:
+        return "intel"
+    if "amd" in value or "radeon" in value:
+        return "amd"
+    return "unknown"
+
+
+class GPUNotSupportedError(RuntimeError):
+    """所選 GPU 或 FFmpeg 發行包不具備指定的視訊編碼功能。"""
 
 
 class EncoderType(Enum):
@@ -68,6 +87,8 @@ class ClipConfig:
     encoder: str = "h264"
     # 處理設備
     device: str = "discrete_gpu"
+    device_name: str = ""
+    gpu_uuid: Optional[str] = None
     # 輸出路徑
     output_path: Optional[Path] = None
     # 來源檔案
@@ -103,6 +124,7 @@ class VideoEditor:
         # 處理狀態
         self._is_processing = False
         self._process_thread: Optional[threading.Thread] = None
+        self._process = None
         self._cancel_event = threading.Event()
         self._progress_callback: Optional[Callable[[float, str, str], None]] = None
         
@@ -170,9 +192,52 @@ class VideoEditor:
         """設定編碼器"""
         self.config.encoder = encoder
 
-    def set_device(self, device: str):
-        """設定處理設備"""
+    def set_device(self, device: str, device_name: str = "", gpu_uuid: Optional[str] = None):
+        """忠實使用介面選擇的設備；名稱用來選擇 GPU 廠牌，UUID 用來指定 NVIDIA 卡。"""
         self.config.device = device
+        self.config.device_name = device_name
+        self.config.gpu_uuid = gpu_uuid if device != "cpu" else None
+
+    def get_duration(self, video_path: Path) -> float:
+        """
+        取得影片時長 (秒)
+        
+        Args:
+            video_path: 影片路徑
+            
+        Returns:
+            影片時長 (秒)，失敗則返回 0.0
+        """
+        if not video_path.exists():
+            return 0.0
+            
+        try:
+            cmd = [
+                str(self.ffmpeg_path),
+                "-i", str(video_path),
+            ]
+            
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            
+            # 從 stderr 中解析時長
+            # 格式: Duration: 00:01:23.45, start: 0.000000, bitrate: 128 kb/s
+            import re
+            match = re.search(r"Duration: (\d{2}:\d{2}:\d{2}\.\d{2})", result.stderr)
+            if match:
+                time_str = match.group(1)
+                parts = time_str.split(":")
+                hours, minutes, seconds = map(float, parts)
+                return hours * 3600 + minutes * 60 + seconds
+            return 0.0
+            
+        except Exception as e:
+            print(f"取得影片時長失敗: {e}")
+            return 0.0
 
     def get_thumbnail(self, video_path: Path, time_offset: float) -> Optional[bytes]:
         """
@@ -229,53 +294,43 @@ class VideoEditor:
             self._progress_callback(progress, message, detail)
 
     def _build_ffmpeg_cmd(self) -> List[str]:
-        """
-        建構 FFmpeg 命令
-        
-        Returns:
-            FFmpeg 命令參數列表
-        """
-        cmd = [str(self.ffmpeg_path)]
-        
-        # 取消事件檢查
+        """建構剪輯指令：輸入選項放在 -i 前，輸出選項放在輸出路徑前。"""
         if self._cancel_event.is_set():
             return []
-        
-        # 輸入檔案
-        input_file = self.config.source_file
-        if input_file and input_file.exists():
-            cmd.extend(["-i", str(input_file)])
-        
-        # 時間設定
-        start = self.config.start_time
-        duration = self.config.end_time - self.config.start_time
-        
-        if duration > 0:
-            cmd.extend(["-ss", str(start), "-t", str(duration)])
-        
-        # 硬體加速設定
-        hwaccel = ""
-        if self.config.device == "discrete_gpu":
-            # NVIDIA CUDA
-            if self._is_cuda_available():
-                hwaccel = "cuda"
-        elif self.config.device == "integrated_gpu":
-            # Intel QSV 或 AMD VAAPI
-            hwaccel = "qsv"  # 簡化處理，使用 QSV
 
-        # 編碼器設定
-        encoder_opts = self._get_encoder_options()
-        
-        # 輸出設定
-        output_file = self.config.output_path or self.clips_dir / "output.mp4"
-        
-        # 組合指令
-        if hwaccel:
-            cmd.extend(["-hwaccel", hwaccel])
-        
-        cmd.extend(encoder_opts)
+        input_file = self.config.source_file
+        if not input_file or not input_file.is_file():
+            raise ValueError("來源影片不存在")
+
+        start = float(self.config.start_time)
+        duration = float(self.config.end_time) - start
+        if not math.isfinite(start) or not math.isfinite(duration) or start < 0 or duration <= 0:
+            raise ValueError("無效的剪輯時間範圍")
+
+        # -ss 是輸入尋址；重新編碼時 FFmpeg 會精確搜尋所選時間點。
+        # 所有編碼器選項（包含「跟來源一致」）皆重新編碼。
+        # GPU 重新編碼由選定廠牌的硬體編碼器執行；軟體解碼不代表改用 CPU 編碼。
+        cmd = [str(self.ffmpeg_path), "-hide_banner", "-loglevel", "error",
+               "-nostdin", "-n", "-progress", "pipe:1", "-nostats",
+               "-ss", f"{start:.6f}", "-i", str(input_file),
+               "-t", f"{duration:.6f}", "-map", "0:V:0", "-map", "0:a?"]
+
+        output_file = Path(self.config.output_path or self.clips_dir / "output.mp4")
+        encoder = self.config.encoder
+        source_mode = encoder == "source"
+        if source_mode:
+            source_codec = self._get_source_video_codec(input_file)
+            encoder = {"hevc": "h265"}.get(source_codec, source_codec)
+            # MP4 不支援 VP8；保留影片編碼時必須改用可容納 VP8 + AAC 的 MKV。
+            if encoder == "vp8" and output_file.suffix.lower() in (".mp4", ".m4v", ".mov"):
+                output_file = self._unique_output_path(output_file.with_suffix(".mkv"))
+                self.config.output_path = output_file
+                print(f"[剪輯] VP8 保留來源編碼，輸出改用 MKV：{output_file}", flush=True)
+            print(f"[剪輯] 來源影片編碼：{source_codec}；以相同編碼重新編碼", flush=True)
+
+        opts = self._get_encoder_options(encoder, source_mode=source_mode)
+        cmd.extend(opts)
         cmd.append(str(output_file))
-        
         return cmd
 
     def _is_cuda_available(self) -> bool:
@@ -290,74 +345,165 @@ class VideoEditor:
         except:
             return False
 
-    def _get_encoder_options(self) -> List[str]:
-        """
-        取得編碼器選項
-        
-        Returns:
-            FFmpeg 編碼器參數列表
-        """
-        encoder = self.config.encoder
-        device = self.config.device
-        
-        opts = []
-        
-        # 如果使用來源編碼，直接複製
-        if encoder == "source" or encoder == "h264":
+    def _get_source_video_codec(self, video_path: Path) -> str:
+        """使用 FFprobe 讀取真正的影片編碼，不將封面圖誤認為影片軌。"""
+        ffprobe_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
+        sibling = self.ffmpeg_path.with_name(ffprobe_name)
+        ffprobe = str(sibling) if sibling.is_file() else shutil.which(ffprobe_name)
+        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        common = dict(capture_output=True, text=True, encoding="utf-8",
+                      errors="replace", timeout=15, creationflags=creation_flags)
+        if ffprobe:
+            try:
+                result = subprocess.run([
+                    ffprobe, "-v", "error", "-select_streams", "V:0",
+                    "-show_entries", "stream=codec_name", "-of", "json", str(video_path),
+                ], **common)
+                if result.returncode == 0:
+                    streams = json.loads(result.stdout).get("streams", [])
+                    if streams:
+                        codec = streams[0].get("codec_name", "").strip().lower()
+                        if codec and codec not in ("unknown", "none"):
+                            return codec
+                    else:
+                        raise ValueError("來源檔案沒有可重新編碼的影片軌道")
+            except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                pass
+        # 若發行包沒有 ffprobe，從 FFmpeg 本身的媒體資訊擷取編碼名稱。
+        result = subprocess.run([str(self.ffmpeg_path), "-hide_banner", "-i", str(video_path)], **common)
+        for line in result.stderr.splitlines():
+            if "attached pic" in line.lower() or "thumbnail" in line.lower():
+                continue
+            match = re.search(r"Stream[^\r\n]*?Video:\s*([a-zA-Z0-9_]+)", line)
+            if match:
+                codec = match.group(1).lower()
+                if codec not in ("unknown", "none"):
+                    return codec
+        raise ValueError("無法判斷來源影片的編碼格式；請確認 FFmpeg 能讀取該檔案")
+
+    def _available_video_encoders(self):
+        """確認 FFmpeg 發行包實際具備哪些編碼器；不等同硬體支援檢測。"""
+        result = subprocess.run([
+            str(self.ffmpeg_path), "-hide_banner", "-encoders",
+        ], capture_output=True, text=True, encoding="utf-8", errors="replace",
+           timeout=15, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        if result.returncode != 0:
+            raise RuntimeError("無法查詢 FFmpeg 支援的編碼器")
+        return set(re.findall(r"^\s*V\S{5}\s+(\S+)", result.stdout, re.MULTILINE))
+
+    def _get_encoder_options(self, encoder=None, source_mode=False) -> List[str]:
+        """選擇相符的視訊編碼器，音訊一律重新編碼為 AAC。"""
+        if encoder is None:
+            encoder = self.config.encoder
             if encoder == "source":
-                # 複製來源編碼
-                opts.extend(["-c:v", "copy", "-c:a", "copy"])
-            else:
-                # 使用 h264
-                if device == "discrete_gpu":
-                    opts.extend(["-c:v", "h264_nvenc"])
-                elif device == "integrated_gpu":
-                    opts.extend(["-c:v", "h264_qsv"])
-                else:
-                    opts.extend(["-c:v", "libx264"])
-            opts.extend(["-c:a", "aac"])
-        
-        elif encoder == "h265":
-            if device == "discrete_gpu":
-                opts.extend(["-c:v", "hevc_nvenc"])
-            elif device == "integrated_gpu":
-                opts.extend(["-c:v", "hevc_qsv"])
-            else:
-                opts.extend(["-c:v", "libx265"])
-            opts.extend(["-c:a", "aac"])
-        
-        elif encoder == "av1":
-            if device == "discrete_gpu":
-                opts.extend(["-c:v", "av1_nvenc"])
-            elif device == "integrated_gpu":
-                opts.extend(["-c:v", "av1_qsv"])
-            else:
-                opts.extend(["-c:v", "libaom-av1"])
-            opts.extend(["-c:a", "aac"])
-        
-        # 設定編碼器參數
-        opts.extend([
-            "-preset", "medium",
-            "-crf", "23",  # 控制畫質，數值越小畫質越好
-            "-pix_fmt", "yuv420p"
-        ])
-        
+                source_mode = True
+                source_codec = self._get_source_video_codec(self.config.source_file)
+                encoder = {"hevc": "h265"}.get(source_codec, source_codec)
+        device = self.config.device
+        device_name = self.config.device_name or ("CPU" if device == "cpu" else device)
+        if device == "cpu":
+            backend = "cpu"
+        elif device in ("discrete_gpu", "integrated_gpu"):
+            # 舊版呼叫方式沒有傳入型號時，保留原本的 NVIDIA / Intel 對應。
+            backend = get_gpu_vendor(self.config.device_name) if self.config.device_name else (
+                "nvidia" if device == "discrete_gpu" else "intel"
+            )
+        else:
+            raise ValueError(f"未指定有效的處理設備：{device}")
+        encoders = {
+            "h264": {"cpu": "libx264", "nvidia": "h264_nvenc", "intel": "h264_qsv", "amd": "h264_amf"},
+            "h265": {"cpu": "libx265", "nvidia": "hevc_nvenc", "intel": "hevc_qsv", "amd": "hevc_amf"},
+            "av1": {"cpu": "libaom-av1", "nvidia": "av1_nvenc", "intel": "av1_qsv", "amd": "av1_amf"},
+            "vp9": {"cpu": "libvpx-vp9", "intel": "vp9_qsv"},
+            "vp8": {"cpu": "libvpx"},
+            "mpeg4": {"cpu": "mpeg4"},
+            "mpeg2video": {"cpu": "mpeg2video", "intel": "mpeg2_qsv"},
+        }
+        if encoder not in encoders:
+            if device != "cpu":
+                raise GPUNotSupportedError(
+                    f"目前無法使用 {device_name} 編碼 {encoder.upper()}。請選擇其他 GPU 或使用 CPU；"
+                    "若 CPU 也不支援此格式，請手動選擇 H.264、H.265 或 AV1。"
+                )
+            raise ValueError(f"來源編碼 {encoder} 尚未支援重新編碼，請手動選擇 H.264、H.265 或 AV1")
+        selected = encoders[encoder].get(backend)
+        if selected is None and device != "cpu":
+            # 不支援時立即停止。禁止自動換用 CPU 或其他 GPU。
+            raise GPUNotSupportedError(
+                f"{device_name} 不支援 {encoder.upper()} 硬體編碼。請選擇其他 GPU 或使用 CPU。"
+            )
+        if selected is None:
+            raise ValueError(f"CPU 不支援 {encoder.upper()} 編碼")
+
+        available = self._available_video_encoders()
+        # CPU 模式下，同一編碼格式可選用另一個 CPU 軟體編碼器。
+        if backend == "cpu" and selected not in available and encoder == "av1" and "libsvtav1" in available:
+            selected = "libsvtav1"
+        if selected not in available:
+            if device != "cpu":
+                raise GPUNotSupportedError(
+                    f"目前的 FFmpeg 缺少 {device_name} 的 {encoder.upper()} 硬體編碼器（{selected}）。"
+                    "請選擇其他 GPU 或使用 CPU。"
+                )
+            raise ValueError(f"此 FFmpeg 發行包缺少 {encoder.upper()} 的 CPU 編碼器（{selected}）")
+        print(f"[剪輯] 設定設備：{device_name}；使用編碼器：{selected}", flush=True)
+
+        opts = ["-c:v", selected]
+        if selected.endswith("_nvenc"):
+            opts.extend(["-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"])
+            if self.config.gpu_uuid:
+                # 子程序 CUDA_VISIBLE_DEVICES 只保留使用者選中的 NVIDIA 卡。
+                opts.extend(["-gpu", "0"])
+        elif selected.endswith("_amf"):
+            opts.extend(["-pix_fmt", "nv12"])
+        elif selected.endswith("_qsv"):
+            opts.extend(["-preset", "medium", "-global_quality", "23", "-pix_fmt", "nv12"])
+        elif selected == "libaom-av1":
+            opts.extend(["-cpu-used", "5", "-crf", "23", "-b:v", "0", "-pix_fmt", "yuv420p"])
+        elif selected == "libsvtav1":
+            opts.extend(["-preset", "8", "-crf", "30", "-pix_fmt", "yuv420p"])
+        elif selected == "libvpx-vp9":
+            opts.extend(["-deadline", "good", "-cpu-used", "4", "-crf", "30", "-b:v", "0", "-pix_fmt", "yuv420p"])
+        elif selected == "libvpx":
+            opts.extend(["-deadline", "good", "-cpu-used", "4", "-crf", "10", "-b:v", "2M", "-pix_fmt", "yuv420p"])
+        elif selected in ("mpeg4", "mpeg2video"):
+            opts.extend(["-q:v", "3", "-pix_fmt", "yuv420p"])
+        else:
+            opts.extend(["-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p"])
+        opts.extend(["-c:a", "aac"])
         return opts
 
+    def _unique_output_path(self, path: Path) -> Path:
+        """輸出已存在時自動加編號，不覆寫舊影片。"""
+        if not path.exists():
+            return path
+        index = 1
+        while True:
+            candidate = path.with_name(f"{path.stem} ({index}){path.suffix}")
+            if not candidate.exists():
+                return candidate
+            index += 1
+
     def _process_worker(self):
-        """處理工作執行緒"""
+        """讀取 FFmpeg 的實際輸出時間與錯誤訊息。"""
         process = None
+        terminal = (0.0, "剪輯失敗", "未知錯誤")
+        errors = deque(maxlen=12)
         try:
             cmd = self._build_ffmpeg_cmd()
             if not cmd:
-                self._report_progress(0, "已取消", "取消")
+                terminal = (0.0, "已取消", "取消")
                 return
-            
+
+            # 除錯時可直接從終端查看完整指令與 FFmpeg 真正的失敗原因。
+            print("[剪輯] FFmpeg:", subprocess.list2cmdline(cmd), flush=True)
             env = os.environ.copy()
-            env["PYTHONUNBUFFERED"] = "1"
-            
+            if self.config.device != "cpu" and self.config.gpu_uuid:
+                # NVENC 只看得到使用者指定的 NVIDIA 卡，不會跑到另一張卡。
+                env["CUDA_VISIBLE_DEVICES"] = self.config.gpu_uuid
             process = subprocess.Popen(
                 cmd,
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
@@ -365,54 +511,71 @@ class VideoEditor:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
-                env=env,
-                creationflags=(
-                    subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                ),
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
-            
-            self._is_processing = True
-            
-            last_progress = 0
+            self._process = process
+            duration = self.config.end_time - self.config.start_time
+            last_progress = -1
             with process.stdout:
                 for raw_line in process.stdout:
                     if self._cancel_event.is_set():
                         break
                     line = raw_line.strip()
-                    
-                    # 解析進度資訊
-                    if "frame=" in line or "time=" in line:
-                        # 簡化進度計算
-                        if self.config.end_time > self.config.start_time:
-                            progress = min(100.0, (self.config.start_time + 
-                                (process.poll() or 0) * 0.1 - self.config.start_time) / 
-                                (self.config.end_time - self.config.start_time) * 100)
-                            if int(progress) > last_progress:
-                                self._report_progress(progress, "正在處理...", "")
-                                last_progress = int(progress)
-            
-            # 等待結束
+                    if not line:
+                        continue
+                    key, sep, value = line.partition("=")
+                    if sep and key in ("out_time_us", "out_time_ms"):
+                        # FFmpeg 的 out_time_us / out_time_ms 皆以微秒回報。
+                        try:
+                            seconds = int(value) / 1_000_000
+                        except ValueError:
+                            continue
+                        progress = min(99, max(0, int(seconds / duration * 100)))
+                        if progress > last_progress:
+                            last_progress = progress
+                            self._report_progress(float(progress), "正在剪輯...", "")
+                    elif sep and re.fullmatch(r"[a-z0-9_]+", key):
+                        # 其他 FFmpeg -progress 機器可讀欄位。
+                        continue
+                    else:
+                        errors.append(line)
+                        print("[FFmpeg]", line, flush=True)
+
             if self._cancel_event.is_set():
-                self._report_progress(0, "已取消", "取消")
+                terminal = (0.0, "已取消", "取消")
             else:
                 return_code = process.wait()
                 if return_code == 0:
                     output_path = self.config.output_path or self.clips_dir / "output.mp4"
-                    self._report_progress(100, "剪輯完成!", str(output_path))
+                    terminal = (100.0, "剪輯完成!", str(output_path))
                 else:
-                    self._report_progress(0, "剪輯失敗", f"退出碼: {return_code}")
-                    
+                    # Windows 某些 FFmpeg 版本的負數退出碼由 Python 讀成 unsigned DWORD。
+                    normalized_code = return_code
+                    if os.name == "nt" and 0x80000000 <= return_code <= 0xFFFFFFFF:
+                        normalized_code = return_code - 0x100000000
+                    reason = " | ".join(errors)[-350:] or "請查看終端中的 FFmpeg 訊息"
+                    if self.config.device != "cpu":
+                        terminal = (0.0, "剪輯失敗：GPU 無法編碼",
+                                    f"所選 GPU 無法完成編碼（可能不支援或初始化失敗）。"
+                                    f"請選擇其他 GPU 或使用 CPU。\nFFmpeg 退出碼: {normalized_code}；{reason}")
+                    else:
+                        terminal = (0.0, "剪輯失敗", f"退出碼: {normalized_code}；{reason}")
+
+        except GPUNotSupportedError as e:
+            print(f"[剪輯] GPU 不支援：{e}", flush=True)
+            terminal = (0.0, "剪輯失敗：GPU 不支援", str(e))
         except Exception as e:
-            self._report_progress(0, f"剪輯失敗: {e}", "錯誤")
+            print(f"[剪輯] {e}", flush=True)
+            terminal = (0.0, "剪輯失敗", str(e))
         finally:
             try:
                 if process is not None and process.poll() is None:
                     self._terminate_process(process)
-            except:
+            except Exception:
                 pass
             self._is_processing = False
-            with threading.Lock():
-                self._process = None
+            self._process = None
+            self._report_progress(*terminal)
 
     def _terminate_process(self, process):
         """終止處理程序"""
@@ -440,14 +603,14 @@ class VideoEditor:
             self._report_progress(0, "請選擇來源影片", "")
             return False
         
-        # 設定輸出路徑
-        if not self.config.output_path:
-            self.config.output_path = self.clips_dir / "output.mp4"
-        
-        # 禁用獨顯檢查，讓使用者自行選擇
-        if self.config.device == "discrete_gpu" and not self._is_cuda_available():
-            # 如果沒有 NVIDIA GPU，回退到 CPU
-            pass  # 讓 FFmpeg 自己處理不支援的編碼器
+        # 設定輸出路徑：保留之前成功輸出的檔案。
+        output = Path(self.config.output_path or self.clips_dir / "output.mp4")
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            self.config.output_path = self._unique_output_path(output)
+        except OSError as exc:
+            self._report_progress(0, "剪輯失敗", str(exc))
+            return False
         
         self._cancel_event.clear()
         self._is_processing = True
