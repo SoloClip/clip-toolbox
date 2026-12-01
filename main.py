@@ -52,6 +52,9 @@ from PyQt5.QtGui import QIcon, QPixmap, QImage, QPainter, QColor, QPen
 from src.services.installer import ToolInstaller
 from src.services.downloader import VideoDownloader, QualityOption, QUALITY_OPTIONS
 from src.services.editor import VideoEditor, EncoderType, ProcessingDevice, get_gpu_vendor
+from src.services.subtitle import (
+    SubtitleGenerator, SubtitleConfig, LANGUAGE_OPTIONS, MODEL_OPTIONS, FORMAT_OPTIONS, list_vulkan_devices
+)
 
 
 # 下拉選單樣式：選項反白改成「淺藍底 + 深色字」，不會再出現白字看不到的問題
@@ -516,6 +519,7 @@ class MainWindow(QMainWindow):
     # 工作執行緒只發送訊號，不直接操作 Qt 介面。
     download_progress_signal = pyqtSignal(float, str, str)
     clip_progress_signal = pyqtSignal(float, str, str)
+    subtitle_progress_signal = pyqtSignal(float, str, str)
     media_ready_signal = pyqtSignal(object)
     thumbnail_ready_signal = pyqtSignal(object)
 
@@ -557,6 +561,13 @@ class MainWindow(QMainWindow):
         
         # 偵測所有 GPU / CPU 型號（供「處理設備」下拉選單使用）
         self.processors = detect_processors()
+
+        # Whisper.cpp 字幕服務：打包後使用執行檔旁的持久資料夾，不將模型放進暫存 _MEIPASS。
+        subtitle_root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_ROOT
+        self.subtitle = SubtitleGenerator(subtitle_root / "output" / "subtitle", subtitle_root)
+        self.subtitle_progress_signal.connect(self.on_subtitle_progress, Qt.QueuedConnection)
+        self.subtitle.set_progress_callback(self.subtitle_progress_signal.emit)
+        self._subtitle_close_pending = False
         
         # 影片預覽：讀取長度及影格均在背景執行，Qt 介面只在主執行緒更新。
         self._source_generation = 0
@@ -686,6 +697,7 @@ class MainWindow(QMainWindow):
         tab_widget.addTab(self.home_tab_widget, "🏠 首頁")
         tab_widget.addTab(self.create_download_tab(), "📥 下載影片")
         tab_widget.addTab(self.create_edit_tab(), "✂️ 剪輯影片")
+        tab_widget.addTab(self.create_subtitle_tab(), "📝 字幕轉錄")
         tab_widget.addTab(self.create_settings_tab(), "⚙️ 設定")
         
         self.setCentralWidget(tab_widget)
@@ -1269,7 +1281,6 @@ class MainWindow(QMainWindow):
             return
         if device != "cpu":
             # NVIDIA UUID 可精確指定顯示卡。其他同廠牌多張卡若無法辨識
-            # 實際硬體索引，寧可提示未支援，也不要偷偷挑選另一張顯示卡。
             vendor = get_gpu_vendor(name)
             same_vendor = sum(1 for i in range(self.device_combo.count())
                               if self.device_combo.itemData(i) != "cpu"
@@ -1568,6 +1579,288 @@ class MainWindow(QMainWindow):
         scroll.setWidget(widget)
         return scroll
     
+    def create_subtitle_tab(self):
+        """建立 Whisper.cpp 字幕輸出分頁。"""
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(10)
+        title = QLabel("📝字幕轉錄")
+        title.setStyleSheet("font-size: 18px; font-weight: bold; padding: 10px;")
+        layout.addWidget(title)
+        desc = QLabel("選擇影片或音訊，使用 Whisper.cpp 自動辨識語音並輸出字幕檔。")
+        desc.setStyleSheet("color: #666;")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        source_frame = QFrame()
+        source_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        source_layout = QHBoxLayout(source_frame)
+        self.subtitle_source_input = QLineEdit()
+        self.subtitle_source_input.setPlaceholderText("請輸入或瀏覽影片／音訊檔案路徑...")
+        self.subtitle_source_input.setMinimumHeight(40)
+        self.subtitle_source_input.setStyleSheet("font-size: 14px; padding: 5px;")
+        self.subtitle_browse_btn = QPushButton("瀏覽...")
+        self.subtitle_browse_btn.setFixedWidth(80)
+        self.subtitle_browse_btn.clicked.connect(self.browse_subtitle_file)
+        source_layout.addWidget(QLabel("來源檔案:"))
+        source_layout.addWidget(self.subtitle_source_input, 1)
+        source_layout.addWidget(self.subtitle_browse_btn)
+        layout.addWidget(source_frame)
+
+        def combo_panel(label_text, options):
+            frame = QFrame()
+            frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+            panel = QVBoxLayout(frame)
+            label = QLabel(label_text)
+            label.setStyleSheet("font-weight: bold;")
+            panel.addWidget(label)
+            combo = QComboBox()
+            for name, value in options:
+                combo.addItem(name, value)
+            combo.setMinimumHeight(40)
+            combo.setStyleSheet(COMBO_STYLE)
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(14)
+            combo.setMaxVisibleItems(15)
+            panel.addWidget(combo)
+            return frame, panel, combo
+
+        language_row = QHBoxLayout()
+        lang_frame, lang_panel, self.subtitle_language_combo = combo_panel("辨識語言:", LANGUAGE_OPTIONS)
+        self.subtitle_traditional_check = QCheckBox("避免輸出簡體中文（轉換為繁體）")
+        self.subtitle_traditional_check.setChecked(True)
+        lang_panel.addWidget(self.subtitle_traditional_check)
+        format_frame, format_panel, self.subtitle_format_combo = combo_panel("字幕格式:", FORMAT_OPTIONS)
+        format_panel.addStretch()
+        language_row.addWidget(lang_frame, 1)
+        language_row.addWidget(format_frame, 1)
+        layout.addLayout(language_row)
+
+        # 字幕設備以 Vulkan 實際看到的 GPU 名稱為準，避免 AMD 內顯等
+        # Windows 裝置名稱與 Vulkan 驅動名稱不同而無法正確對應。
+        # 若 Vulkan 無法載入，仍可顯示作業系統的設備並於啟動時提示。
+        subtitle_processors = self.processors
+        vk_vendor_by_name = {}
+        if os.name == "nt" or sys.platform.startswith("linux"):
+            try:
+                vk_devices = list_vulkan_devices()
+                if vk_devices:
+                    vk_devices = sorted(vk_devices, key=lambda d: 0 if d.kind == "discrete_gpu" else 1)
+                    vk_vendor_by_name = {d.name: d.vendor for d in vk_devices}
+                    subtitle_processors = [
+                        (d.kind, "GPU: " + d.name, None) for d in vk_devices
+                    ] + [p for p in self.processors if p[0] == "cpu"]
+            except (OSError, RuntimeError):
+                pass
+        device_options = []
+        gpu_number = 0
+        for kind, name, uuid in subtitle_processors:
+            if kind == "cpu":
+                device_options.append((name, ("cpu", "", "", False)))
+                continue
+            model_name = name.removeprefix("GPU:").strip()
+            vendor = vk_vendor_by_name.get(model_name, get_gpu_vendor(model_name))
+            backend = "Vulkan" if vendor in ("nvidia", "amd", "intel") else "待確認"
+            ambiguous = not uuid and sum(
+                1 for other_kind, other_name, other_uuid in subtitle_processors
+                if other_kind != "cpu" and other_name == name
+            ) > 1
+            device_options.append((f"GPU{gpu_number}: {model_name} [{backend}]",
+                                   (vendor, model_name, uuid or "", ambiguous)))
+            gpu_number += 1
+        if not any(info[0] == "cpu" for _, info in device_options):
+            device_options.append(("CPU", ("cpu", "", "", False)))
+
+        model_row = QHBoxLayout()
+        device_frame, dev_panel, self.subtitle_device_combo = combo_panel("處理設備:", device_options)
+        gpu0 = next((i for i, (name, _) in enumerate(device_options) if name.startswith("GPU0:")), 0)
+        self.subtitle_device_combo.setCurrentIndex(gpu0)
+        fm = self.subtitle_device_combo.fontMetrics()
+        self.subtitle_device_combo.view().setMinimumWidth(
+            max(fm.horizontalAdvance(name) for name, _ in device_options) + 60
+        )
+        model_frame, model_panel, self.subtitle_model_combo = combo_panel("Whisper 模型:", MODEL_OPTIONS)
+        model_row.addWidget(device_frame, 1)
+        model_row.addWidget(model_frame, 1)
+        layout.addLayout(model_row)
+        self.subtitle_vad_check = QCheckBox("啟用 VAD 語音偵測（減少靜音及背景音樂產生的錯誤字幕）")
+        self.subtitle_vad_check.setChecked(True)
+        self.subtitle_vad_check.setToolTip("可能略過極輕微或很短的語音；若漏字可取消勾選重試。")
+        layout.addWidget(self.subtitle_vad_check)
+        note = QLabel("依選擇的設備執行，不支援時請手動更換設備。"
+                      "首次輸出會下載 Lemonade SDK 的 Whisper.cpp 執行檔及模型。")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #666; font-size: 12px;")
+        layout.addWidget(note)
+
+        output_frame = QFrame()
+        output_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        output_layout = QHBoxLayout(output_frame)
+        self.subtitle_output_input = QLineEdit(str(self.subtitle.output_dir))
+        self.subtitle_output_input.setReadOnly(True)
+        self.subtitle_output_browse_btn = QPushButton("瀏覽...")
+        self.subtitle_output_browse_btn.setFixedWidth(80)
+        self.subtitle_output_browse_btn.clicked.connect(self.browse_subtitle_output_folder)
+        open_btn = QPushButton("開啟資料夾")
+        open_btn.clicked.connect(self.open_subtitle_folder)
+        output_layout.addWidget(QLabel("輸出位置:"))
+        output_layout.addWidget(self.subtitle_output_input, 1)
+        output_layout.addWidget(self.subtitle_output_browse_btn)
+        output_layout.addWidget(open_btn)
+        layout.addWidget(output_frame)
+
+        self.subtitle_start_btn = QPushButton("開始輸出")
+        self.subtitle_start_btn.setMinimumHeight(50)
+        self.subtitle_start_btn.setStyleSheet(self.clip_start_btn.styleSheet())
+        self.subtitle_start_btn.clicked.connect(self.start_subtitle)
+        self.subtitle_stop_btn = QPushButton("停止輸出")
+        self.subtitle_stop_btn.setFixedHeight(40)
+        self.subtitle_stop_btn.setStyleSheet(self.clip_stop_btn.styleSheet() + """
+            QPushButton:disabled { background-color: #cccccc; }
+        """)
+        self.subtitle_stop_btn.clicked.connect(self.stop_subtitle)
+        self.subtitle_stop_btn.setEnabled(False)
+        self.subtitle_progress_bar = QProgressBar()
+        self.subtitle_progress_bar.setRange(0, 100)
+        self.subtitle_progress_bar.setValue(0)
+        self.subtitle_status_label = QLabel("就緒")
+        self.subtitle_status_label.setStyleSheet("color: #666;")
+        self.subtitle_status_label.setWordWrap(True)
+        for item in (self.subtitle_start_btn, self.subtitle_stop_btn,
+                     self.subtitle_progress_bar, self.subtitle_status_label):
+            layout.addWidget(item)
+        layout.addStretch()
+        self.subtitle_language_combo.currentIndexChanged.connect(self.on_subtitle_language_changed)
+        self.on_subtitle_language_changed()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(widget)
+        return scroll
+
+    def on_subtitle_language_changed(self, *args):
+        chinese = self.subtitle_language_combo.currentData() in ("zh", "yue")
+        self.subtitle_traditional_check.setEnabled(chinese and self.subtitle_language_combo.isEnabled())
+        self.subtitle_traditional_check.setToolTip(
+            "辨識語言為中文或粵語時，可將輸出字幕轉為繁體中文。"
+            if not chinese else "轉錄完成後使用 OpenCC 轉換為繁體，保留時間碼。"
+        )
+
+    def browse_subtitle_file(self):
+        current = self.subtitle_source_input.text().strip()
+        initial = str(Path(current).parent) if current else str(OUTPUT_DIR / "downloads")
+        if not Path(initial).is_dir():
+            initial = str(APP_ROOT)
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "選擇影片或音訊", initial,
+            "影片與音訊 (*.mp4 *.mkv *.mov *.avi *.webm *.wmv *.flv *.ts *.m4v "
+            "*.mp3 *.wav *.m4a *.aac *.flac *.ogg *.opus *.wma);;所有檔案 (*)"
+        )
+        if filename:
+            self.subtitle_source_input.setText(filename)
+
+    def browse_subtitle_output_folder(self):
+        """選擇字幕輸出資料夾；正在輸出時不得變更。"""
+        if self.subtitle.is_processing():
+            return
+        current = self.subtitle.output_dir
+        initial = current if current.is_dir() else current.parent
+        if not initial.is_dir():
+            initial = self.subtitle.app_root
+        directory = QFileDialog.getExistingDirectory(
+            self, "選擇字幕輸出資料夾", str(initial)
+        )
+        if directory:
+            try:
+                folder = Path(directory).expanduser().resolve()
+                if not folder.is_dir():
+                    raise RuntimeError("選擇的資料夾不存在。")
+                self.subtitle.output_dir = folder
+                self.subtitle_output_input.setText(str(folder))
+            except (OSError, RuntimeError) as exc:
+                QMessageBox.warning(self, "無法選擇輸出資料夾", str(exc))
+
+    def open_subtitle_folder(self):
+        try:
+            folder = self.subtitle.output_dir
+            folder.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(str(folder))
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(folder)])
+        except Exception as exc:
+            QMessageBox.warning(self, "無法開啟資料夾", str(exc))
+
+    def _set_subtitle_running(self, running):
+        self.subtitle_start_btn.setEnabled(not running)
+        self.subtitle_stop_btn.setEnabled(running)
+        for control in (self.subtitle_source_input, self.subtitle_browse_btn,
+                        self.subtitle_language_combo, self.subtitle_format_combo,
+                        self.subtitle_device_combo, self.subtitle_model_combo,
+                        self.subtitle_vad_check, self.subtitle_output_browse_btn):
+            control.setEnabled(not running)
+        self.on_subtitle_language_changed()
+
+    def start_subtitle(self):
+        if self.subtitle.is_processing():
+            return
+        source = self.subtitle_source_input.text().strip().strip('"')
+        if not source or not Path(source).is_file():
+            QMessageBox.warning(self, "來源檔案", "請選擇有效的影片或音訊檔案。")
+            return
+        vendor, gpu_name, uuid, ambiguous = self.subtitle_device_combo.currentData()
+        config = SubtitleConfig(
+            source=source,
+            language=self.subtitle_language_combo.currentData(),
+            model=self.subtitle_model_combo.currentData(),
+            output_format=self.subtitle_format_combo.currentData(),
+            traditional=(self.subtitle_traditional_check.isChecked()
+                         and self.subtitle_traditional_check.isEnabled()),
+            vendor=vendor, gpu_name=gpu_name, gpu_uuid=uuid, ambiguous_gpu=ambiguous,
+            vad=self.subtitle_vad_check.isChecked(),
+        )
+        self._set_subtitle_running(True)
+        self.subtitle_progress_bar.setValue(0)
+        self.subtitle_status_label.setText("正在準備 Whisper.cpp...")
+        try:
+            if not self.subtitle.start(config, ffmpeg_path=self.installer.get_ffmpeg_path()):
+                self._set_subtitle_running(False)
+        except Exception as exc:
+            self._set_subtitle_running(False)
+            self.subtitle_status_label.setText("字幕啟動失敗：" + str(exc))
+            QMessageBox.warning(self, "字幕啟動失敗", str(exc))
+
+    def stop_subtitle(self):
+        if self.subtitle.is_processing():
+            self.subtitle_stop_btn.setEnabled(False)
+            self.subtitle_status_label.setText("正在停止字幕轉錄...")
+            self.subtitle.stop()
+
+    @pyqtSlot(float, str, str)
+    def on_subtitle_progress(self, progress, message, state):
+        self.subtitle_progress_bar.setValue(int(progress))
+        if state == "處理中" and not self.subtitle_stop_btn.isEnabled():
+            return  # 使用者已要求停止，等候背景程序結束。
+        self.subtitle_status_label.setText(message)
+        if state in ("完成", "失敗", "取消"):
+            self._set_subtitle_running(False)
+            if self._subtitle_close_pending:
+                QTimer.singleShot(0, self.close)
+            elif state == "失敗":
+                self.subtitle_status_label.setText("字幕轉錄失敗：" + message)
+                QMessageBox.warning(self, "字幕轉錄失敗", message)
+
+    def closeEvent(self, event):
+        # 關閉程式前，避免留下持續運算的 Whisper 子程序。
+        if self.subtitle.is_processing():
+            event.ignore()
+            if not self._subtitle_close_pending:
+                self._subtitle_close_pending = True
+                self.stop_subtitle()
+                self.subtitle_status_label.setText("正在停止字幕轉錄，完成後將關閉視窗...")
+            return
+        super().closeEvent(event)
+
     def create_settings_tab(self):
         """建立設定分頁"""
         widget = QWidget()
