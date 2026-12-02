@@ -6,6 +6,9 @@ on:
       - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -48,7 +51,20 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libegl1 libx11-xcb1 libxcb-xinerama0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-render-util0
+          sudo apt-get install -y libgl1 libegl1 libx11-xcb1 libxcb-xinerama0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-render-util0 ffmpeg
+
+      - name: Ensure FFmpeg is available (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $env:Path = "C:\ProgramData\chocolatey\bin;$env:Path"
+          "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          ffmpeg -version
+          ffprobe -version
 
       - name: Install Python dependencies
         shell: bash
@@ -59,24 +75,35 @@ jobs:
           python -m pip install 'pyinstaller>=6.15,<7'
           python -m pip check
 
-      - name: Check application
+      - name: Check macOS first-run portable tools
+        if: runner.os == 'macOS'
         shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
+        timeout-minutes: 12
+        run: |
+          python ci/check_macos_tools.py "$RUNNER_TEMP/videotoolbox-tool-test"
+
+      - name: Check application before packaging
+        shell: bash
         timeout-minutes: 5
         run: |
-          python -m compileall -q main.py src
-          # 明確驗證 NumPy / ONNX Runtime 可匯入，避免 main.py 的選用依賴錯誤被略過。
-          # 不啟動 GUI、不下載模型，也不要求 CI 主機具備實體 GPU。
-          python -c "import sys, numpy, onnxruntime as ort; p = ort.get_available_providers(); print('NumPy:', numpy.__version__); print('ONNX Runtime:', ort.__version__, p); assert 'CPUExecutionProvider' in p; assert sys.platform != 'win32' or 'DmlExecutionProvider' in p, 'Windows x64 requires ONNX Runtime DirectML'"
-          python -c "import main; print('Application imports successfully')"
+          python -m compileall -q main.py src ci
+          python -m yt_dlp --version
+          python ci/check_release.py --source --report test-results/source.log
+
+      - name: Build bundled macOS ARM64 Whisper.cpp
+        if: runner.os == 'macOS'
+        shell: bash
+        timeout-minutes: 22
+        run: |
+          bash ci/build_macos_whisper.sh "$RUNNER_TEMP/videotoolbox-whisper"
 
       - name: Build portable application
         shell: bash
         run: |
           # 各平台將視窗圖示及 Tabler Icons 授權隨程式封裝。
-          extra=(--collect-all onnxruntime --copy-metadata numpy
+          extra=(--collect-all onnxruntime --collect-data opencc --copy-metadata numpy
                  --add-data "assets/tool.png:assets"
+                 --add-data "assets/tool.ico:assets"
                  --add-data "assets/LICENSE-tabler-icons.txt:assets")
           if [ "$RUNNER_OS" = "Windows" ]; then
             # Windows 使用 DirectML 發行套件；不額外安裝 CUDA 版或 CPU 版。
@@ -84,6 +111,12 @@ jobs:
             extra+=(--windowed --noupx --copy-metadata onnxruntime-directml --icon "assets/tool.ico")
           else
             extra+=(--copy-metadata onnxruntime)
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            # 兩種發行形式可共用此 PyInstaller 成品：CLI 和 MIT 授權隨程式封裝。
+            stage="$RUNNER_TEMP/videotoolbox-whisper"
+            extra+=(--add-binary "$stage/whisper-cli:bin/whisper.cpp/cpu"
+                    --add-data "$stage/licenses:bin/whisper.cpp/cpu/licenses")
           fi
           python -m PyInstaller --noconfirm --clean --onedir --contents-directory . --name VideoToolbox "${extra[@]}" main.py
 
@@ -150,7 +183,7 @@ jobs:
           Write-Host "Source: $crtDir"
 
           # 確保基本 CRT 檔案存在；複製該正式 CRT 目錄內的完整 DLL 集合。
-          $required = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+          $required = @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
           foreach ($name in $required) {
             if (-not (Test-Path -LiteralPath (Join-Path $crtDir $name) -PathType Leaf)) {
               throw "Missing required x64 CRT DLL: $name"
@@ -222,6 +255,32 @@ jobs:
         run: |
           tar -czf "release/VideoToolbox-${{ matrix.platform }}.tar.gz" -C dist VideoToolbox
 
+      - name: Test the extracted portable package
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            archive="release/VideoToolbox-${{ matrix.platform }}.zip"
+          else
+            archive="release/VideoToolbox-${{ matrix.platform }}.tar.gz"
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            export VIDEOTOOLBOX_MAC_WHISPER_FIXTURES="$RUNNER_TEMP/videotoolbox-whisper/fixtures"
+            test -s "$VIDEOTOOLBOX_MAC_WHISPER_FIXTURES/ggml-tiny.bin"
+            test -s "$VIDEOTOOLBOX_MAC_WHISPER_FIXTURES/ggml-silero-v5.1.2.bin"
+            test -s "$VIDEOTOOLBOX_MAC_WHISPER_FIXTURES/audio.wav"
+          fi
+          python ci/check_release.py --archive "$archive" --report test-results/packaged.log
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: tests-${{ matrix.platform }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v6
         with:
@@ -234,7 +293,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 

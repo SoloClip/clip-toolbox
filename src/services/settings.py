@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -80,7 +81,10 @@ def _whisper_version(paths, backend):
         source = "自訂執行檔"
     else:
         exe = _find_whisper_exe(paths.whisper_root / "bin" / "whisper.cpp" / backend)
-        source = "手動安裝"
+        source = "隨程式內附" if sys.platform == "darwin" and getattr(sys, "frozen", False) else "手動安裝"
+        if not exe and getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
+            exe = _find_whisper_exe(Path(sys._MEIPASS) / "bin" / "whisper.cpp" / backend)
+            source = "隨程式內附"
         if not exe:
             exe = _find_whisper_exe(paths.whisper_runtime / backend)
             source = f"安裝套件 {paths.whisper_runtime.name}"
@@ -90,6 +94,15 @@ def _whisper_version(paths, backend):
         exe, "--version",
         r"(?:whisper(?:[. ]cpp|[- ]cli)?\s+version\s*[:=]?\s*|^\s*version\s*[:=]?\s*)(v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.\-]+)?)\b",
     )
+    if version == "已安裝，無法讀取版本" and source == "隨程式內附":
+        # 部分上游版 CLI 不支援 --version；以同一建置產生的公告識別版本。
+        try:
+            notice = (exe.parent / "licenses" / "BUILD-NOTICE.txt").read_text(encoding="utf-8")
+            match = re.search(r"^whisper\.cpp (v\d+\.\d+\.\d+)\s*$", notice, re.M)
+            if match:
+                return f"{match.group(1)}（隨程式內附；建置資訊）"
+        except OSError:
+            pass
     return f"{version}（{source}）"
 
 

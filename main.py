@@ -740,7 +740,7 @@ class MainWindow(QMainWindow):
         self.processors = detect_processors()
 
         # Whisper.cpp 字幕服務：打包後使用執行檔旁的持久資料夾，不將模型放進暫存 _MEIPASS。
-        subtitle_root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_ROOT
+        subtitle_root = APP_ROOT
         self.subtitle = SubtitleGenerator(subtitle_root / "output" / "subtitle", subtitle_root)
         self.subtitle_progress_signal.connect(self.on_subtitle_progress, Qt.QueuedConnection)
         self.subtitle.set_progress_callback(self.subtitle_progress_signal.emit)
@@ -809,33 +809,51 @@ class MainWindow(QMainWindow):
         # 由 Qt 主事件迴圈正常處理畫面更新，不手動呼叫 processEvents()。
     
     def initialize_tools(self):
-        """初始化並確保工具已安裝"""
-        # 檢查 yt-dlp
+        """啟動時檢查 yt-dlp，若有更新則自動安裝官方最新穩定版。"""
+        # 使用原本的啟動流程；先完成更新才讓使用者開始下載。
         is_installed = self.installer.check_yt_dlp(check_version=False)
-        if not is_installed:
-            self.show_download_dialog("正在安裝 yt-dlp...", self.installer.download_yt_dlp)
-        else:
-            # 檢查是否為最新版本
-            current_version = self.installer.get_yt_dlp_version()
-            latest_version = self.installer.get_latest_yt_dlp_version()
-            
-            if current_version and latest_version:
-                if current_version != latest_version:
-                    print(f"yt-dlp 版本過時: 目前 {current_version}，最新 {latest_version}")
-                else:
-                    print(f"yt-dlp 已安裝 (最新版本 {current_version})")
+        current_version = self.installer.get_yt_dlp_version() if is_installed else None
+        latest_version = self.installer.get_latest_yt_dlp_version()
+
+        if latest_version and (
+            not is_installed or self.installer.yt_dlp_update_needed(current_version, latest_version)
+        ):
+            if current_version:
+                title = f"正在更新 yt-dlp：{current_version} → {latest_version}"
             else:
-                print("yt-dlp 已安裝")
-        
-        # 檢查 FFmpeg
+                title = f"正在安裝 yt-dlp {latest_version}..."
+            print(title, flush=True)
+            updated = self.show_download_dialog(
+                title, lambda: self.installer.download_yt_dlp(latest_version)
+            )
+            if updated:
+                self.downloader.yt_dlp_path = self.installer.get_yt_dlp_path()
+                print(f"yt-dlp 已更新至 {latest_version}", flush=True)
+            else:
+                message = (
+                    f"yt-dlp 更新失敗，繼續使用原版本 {current_version}。"
+                    if current_version else "yt-dlp 安裝或修復失敗，請稍後重新啟動程式。"
+                )
+                self.download_progress_label.setText(message)
+                print(message, flush=True)
+        elif latest_version and current_version:
+            # 若本機是較新的版本（例如 nightly），不自動降級。
+            print(f"yt-dlp 已是目前或較新版本：{current_version}", flush=True)
+        elif current_version:
+            print(f"無法查詢 yt-dlp 最新版本，繼續使用 {current_version}", flush=True)
+        else:
+            message = "無法查詢 yt-dlp 官方版本，請檢查網路後重新啟動。"
+            self.download_progress_label.setText(message)
+            print(message, flush=True)
+
+        # 保留原有 FFmpeg 啟動檢查。
         if not self.installer.check_ffmpeg():
             self.show_download_dialog("正在安裝 FFmpeg...", self.installer.download_ffmpeg)
         else:
             print("FFmpeg 已安裝")
-        
-        # 初始化完成後更新首頁工具狀態顯示
+
         self.refresh_home_status()
-    
+
     @pyqtSlot(float, str, str)
     def on_clip_progress(self, progress: float, message: str, detail: str):
         """剪輯進度回調函數"""
@@ -853,30 +871,28 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "GPU 不支援或無法編碼", detail)
     
     def show_download_dialog(self, title: str, download_func):
-        """顯示下載進度對話框"""
-        dialog = QProgressDialog(title, "取消", 0, 100, self)
+        """沿用原工具進度對話框，允許傳入指定版本的 yt-dlp 更新函式。"""
+        dialog = QProgressDialog(title, "", 0, 100, self)
         dialog.setWindowModality(Qt.WindowModal)
         dialog.setMinimumWidth(350)
-        
+        dialog.setCancelButton(None)
+        dialog.setMinimumDuration(0)
+
         self._progress_dialog = dialog
-        
-        # 執行下載 (進度回調已在 __init__ 中設定)
-        if download_func.__name__ == "download_yt_dlp":
-            result = self.installer.download_yt_dlp()
-            # 下載完成後更新 yt_dlp_path
-            if result:
-                self.downloader.yt_dlp_path = self.installer.get_yt_dlp_path()
-                print(f"yt-dlp 路徑已更新: {self.downloader.yt_dlp_path}")
-        else:
-            result = self.installer.download_ffmpeg()
-        
-        dialog.close()
-        
+        try:
+            dialog.show()
+            QApplication.processEvents()
+            result = bool(download_func())
+        finally:
+            dialog.close()
+            self._progress_dialog = None
+
         if result:
             print("✓ 下載完成")
         else:
             print("✗ 下載失敗")
-    
+        return result
+
     def setup_ui(self):
         """建立使用者介面"""
         tab_widget = QTabWidget()
@@ -1151,12 +1167,12 @@ class MainWindow(QMainWindow):
         """開始下載"""
         url = self.url_input.text().strip()
         if not url:
-            print("請先輸入影片 URL")
+            self.download_progress_label.setText("請先輸入影片網址")
             return
-        
+
         # 檢查 URL 是否有效
         if not url.startswith(("http://", "https://")):
-            print("請輸入有效的 URL")
+            self.download_progress_label.setText("請輸入有效的 HTTP 或 HTTPS 網址")
             return
         
         # 更新下載器配置
@@ -1878,8 +1894,12 @@ class MainWindow(QMainWindow):
         self.subtitle_vad_check.setChecked(True)
         self.subtitle_vad_check.setToolTip("可能略過極輕微或很短的語音；若漏字可取消勾選重試。")
         layout.addWidget(self.subtitle_vad_check)
-        note = QLabel("依選擇的設備執行，不支援時請手動更換設備。"
-                      "首次輸出會下載 Lemonade SDK 的 Whisper.cpp 執行檔及模型。")
+        note = QLabel(
+            "macOS ARM64 使用隨程式內附的 Whisper.cpp（CPU）；首次輸出只需下載模型。"
+            if sys.platform == "darwin" else
+            "依選擇的設備執行，不支援時請手動更換設備。"
+            "首次輸出會下載 Lemonade SDK 的 Whisper.cpp 執行檔及模型。"
+        )
         note.setWordWrap(True)
         note.setStyleSheet("color: #666; font-size: 12px;")
         layout.addWidget(note)
@@ -2741,6 +2761,11 @@ def main():
             # 即使 Shell API 無法使用，也不要因此阻止程式啟動。
             if sys.stderr is not None:
                 print(f"[工作列圖示] 設定 AppUserModelID 失敗：{exc}", file=sys.stderr)
+
+    # CI/發布前檢查：可用同一入口測原始碼及實際打包執行檔。
+    if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
+        from src.services.self_test import run
+        sys.exit(run(sys.modules[__name__], sys.argv[2:]))
 
     app = QApplication(sys.argv)
     icon = load_application_icon()

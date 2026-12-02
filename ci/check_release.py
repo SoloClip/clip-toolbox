@@ -1,0 +1,89 @@
+"""執行來源版或解壓後的免安裝版驗收，CI 失敗時回傳非零。"""
+from __future__ import annotations
+
+import argparse
+import locale
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run_test(command, report, cwd, frozen):
+    report = report.resolve()
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.unlink(missing_ok=True)
+    env = os.environ.copy()
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    if frozen:
+        for key in ("PYTHONPATH", "PYTHONHOME", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
+            env.pop(key, None)
+    result = None
+    try:
+        result = subprocess.run([*map(str, command), "--self-test", str(report)],
+                                cwd=cwd, env=env, timeout=300, capture_output=True)
+    finally:
+        if result:
+            print(result.stdout.decode("utf-8", errors="replace"))
+            print(result.stderr.decode("utf-8", errors="replace"))
+        if report.is_file():
+            print(report.read_text(encoding="utf-8", errors="replace"))
+    if not result or result.returncode != 0:
+        raise SystemExit(f"Self-test process failed: {None if result is None else result.returncode}")
+    if not report.is_file() or "SELF_TEST_OK" not in report.read_text(encoding="utf-8"):
+        raise SystemExit("Self-test report is missing or incomplete")
+    print("PASS: process exited successfully and reported SELF_TEST_OK")
+
+
+def main():
+    # GitHub Windows 預設控制台編碼可能無法列印中文報告。
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description=__doc__)
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--source", action="store_true")
+    choice.add_argument("--archive", type=Path)
+    parser.add_argument("--report", type=Path, required=True)
+    args = parser.parse_args()
+    if args.source:
+        run_test([sys.executable, ROOT / "main.py"], args.report, ROOT, False)
+        return
+
+    archive = args.archive.resolve()
+    with tempfile.TemporaryDirectory(prefix="VideoToolbox portable ") as folder:
+        target = Path(folder) / "中文 解壓路徑"
+        target.mkdir()
+        if archive.suffix.lower() == ".zip":
+            with zipfile.ZipFile(archive) as z:
+                if z.testzip() is not None:
+                    raise SystemExit("ZIP integrity check failed")
+                z.extractall(target)
+        elif archive.name.endswith(".tar.gz"):
+            with tarfile.open(archive, "r:gz") as t:
+                t.extractall(target, filter="data")
+        else:
+            raise SystemExit("Unsupported archive")
+        package = target / "VideoToolbox"
+        executable = package / ("VideoToolbox.exe" if os.name == "nt" else "VideoToolbox")
+        for path in (executable, package / "assets" / "tool.png",
+                     package / "assets" / "LICENSE-tabler-icons.txt"):
+            if not path.is_file():
+                raise SystemExit(f"Missing package file: {path}")
+        if os.name == "nt":
+            for name in ("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+                if not (package / name).is_file():
+                    raise SystemExit(f"Missing Windows app-local CRT: {name}")
+        elif not os.access(executable, os.X_OK):
+            raise SystemExit("Portable executable is not executable")
+
+        # 由與專案無關的工作目錄啟動解壓後的實際 EXE/執行檔。
+        run_test([executable], args.report, target, True)
+
+
+if __name__ == "__main__":
+    main()

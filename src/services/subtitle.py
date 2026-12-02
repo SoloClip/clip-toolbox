@@ -362,10 +362,21 @@ class SubtitleGenerator:
         local = self._find_binary(self.app_root / "bin" / "whisper.cpp" / backend)
         if local:
             return local
+        # macOS 安裝版若使用 .app/bundle，PyInstaller 的內建資源可能位於 _MEIPASS。
+        # 免安裝版仍優先使用程式旁 bin/whisper.cpp/<backend>/。
+        if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
+            bundled = self._find_binary(Path(sys._MEIPASS) / "bin" / "whisper.cpp" / backend)
+            if bundled:
+                return bundled
         installed = self.runtime_dir / backend
         exe = self._find_binary(installed)
         if exe:
             return exe
+        if sys.platform == "darwin":
+            raise RuntimeError(
+                "macOS 版本缺少預先封裝的 Whisper.cpp 執行檔。"
+                "請重新下載完整的 macOS ARM64 安裝版或免安裝版。"
+            )
         # 不將 PATH 裡未確認後端的執行檔當作 GPU build。
         machine = platform.machine().lower()
         if machine not in ("amd64", "x86_64"):
