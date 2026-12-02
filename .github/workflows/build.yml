@@ -74,10 +74,14 @@ jobs:
       - name: Build portable application
         shell: bash
         run: |
-          extra=(--collect-all onnxruntime --copy-metadata numpy)
+          # 各平台將視窗圖示及 Tabler Icons 授權隨程式封裝。
+          extra=(--collect-all onnxruntime --copy-metadata numpy
+                 --add-data "assets/tool.png:assets"
+                 --add-data "assets/LICENSE-tabler-icons.txt:assets")
           if [ "$RUNNER_OS" = "Windows" ]; then
             # Windows 使用 DirectML 發行套件；不額外安裝 CUDA 版或 CPU 版。
-            extra+=(--windowed --noupx --copy-metadata onnxruntime-directml)
+            # ICO 嵌入 EXE，與 PyQt5 視窗使用的 PNG 分開處理。
+            extra+=(--windowed --noupx --copy-metadata onnxruntime-directml --icon "assets/tool.ico")
           else
             extra+=(--copy-metadata onnxruntime)
           fi

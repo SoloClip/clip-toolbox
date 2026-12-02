@@ -78,6 +78,128 @@ if not getattr(sys, "frozen", False):
 APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).parent.resolve()
 BIN_DIR = APP_ROOT / "bin"
 OUTPUT_DIR = APP_ROOT / "output"
+# PyInstaller 的內建資源從 _MEIPASS 讀取，輸出及模型仍保留在 APP_ROOT。
+RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", APP_ROOT))
+APP_ICON_PATH = RESOURCE_ROOT / "assets" / "tool.png"
+
+# Tabler Icons — Tool (outline)
+# Source: https://github.com/tabler/tabler-icons
+# Icon: https://tabler.io/icons/icon/tool
+# SVG supplied by the project user; ICO, PNG and ICNS converted from that SVG.
+#
+# MIT License
+#
+# Copyright (c) 2020-2026 Paweł Kuna
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+# 內建備援圖示；即使 assets 未複製或 PyInstaller 資源載入失敗，仍能使用原圖示。
+_EMBEDDED_ICON_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAYAAABccqhmAAAYn0lEQVR42u2de6xdVZ3HP+ee2wKlLaUUy0NooTI8FIsICGio"
+    "A5k4DA/lISEhAxLHZEYFYf5QkgFkSIwyEiivBIxFoo6QjBozJspDqYHICAwvEYZxKC2vliKUR0tp773nnPljrV/O6u45997e"
+    "u/bea5/9/SY7vb2Pvc/ee/0+6/f7rbV+CyRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJkiRJ"
+    "kiRJkiRJKl8NPYLCn/NEz7zT52tJEgASf5bh0fFHe5rnHepxzo4AIQkA5Rv7kDfC1gS/OwPYBZjtj52Bmf7v8ZAYBbYAm/zx"
+    "vv9eewI4DPnf6QgIkgCQ77Myg+1l8POAA4EDgMX+632ABcAewHxgljf8ZgARMt7CCLAZeAt4E3gDeA1Y448XgVX++60en7Ep"
+    "IEgCQBxZD9vKGNNOwCHAkcBRwIeBg72xD+f8mdrAO8DzwHPAE8BTwB89FEI1g78RDCQBYAd6+qzRLAZOAD4NHAcs8a59LwNt"
+    "Z0KFqTzrTsY7CIHUS68DjwMPAQ8Aj/lQQjCQBIBJ9vaNjFv9IeDvgJOBTwJzMn9jnsHQNAx9Kupkjl5exwvA74BfA/cDG4Kf"
+    "DWdAJUm1d/PDWP484D99Dxoa2hguMdfKxNkpHO3g82V/9irwA+AUXDKSSXgUklQLV990GPAdXKIta/RjCRr8ZIAwGngpdjwD"
+    "XOVzFuGzaKpJSHXq9U3HAz8B3guMpFVRo58IBuH9bALuAk4SCKQ6Gv9c4KZMDzk6QEbf72j1CBPuBU4XCKQ6uP0A+wIPj9M7"
+    "1uFo9/By7gdOzcBSiWJpoGL+ucAjvsGP1Mzo+x1ZENwNLAuenbwBaWBc/5tl/OOCIAyJVgCLMgCVpMoa/zFUN6tflkewDviK"
+    "vAGpyrJGuyJI9snQJz7C5/QbYGkAVHkDUqUSf3OBl+lmwmXgO5Ys7ABvAxfLG5Cq6P4fK7d/2mGBff1z4IOCwOAYRx08gH38"
+    "15r/PvUwyrynM3DrDJb5/zfRcKEAkLhm6nVHgWnTG/0S3ASii+guoBIEBIBk9Z4aaVRvoI1bDn0jcB3dkmVKDkpJhgCHAlvp"
+    "JraKTqTZ+oLR4LBx91bw87EeP28nmr8IE4Q/xSVaEQSkFDUMPBkYY5Xn8ac2j8GGCx8EFgZeglQBo6iLyzrme6ml3pCK7KXW"
+    "AuuBV3D1/dbjyndt9F6JfZ5hXN3A+d6QFuKSl4uBvbzLHX5u8wzKTsIN++f7Kdw04tP8vVplJUkqPdfR8Ea0vkAvwK5xxzRD"
+    "mNnA4cA5wLdxk3I29LhW2Z6BeQJP4xZcKRyQkoIAwAUUOxvQIHCdv/4Mfwz7oxkcw5ljPOPZGzgb+B6wuochtkuGwBPABwQB"
+    "KbVQAOAatp/cUgQErs94JDviBQwFkMj+7Vzgc7gCH+/Qf5VfGTmBOWxbHFWSSlO4ou36giEwNk0I9LqXZo9k2xLgmxmvoAwQ"
+    "GAR+FnxOQUASBCJCIAuD0NXeHTdv/8/0ns5bJASWZzwwSRIEIkMgvLdwdGcecBluWW+H4odBDQJf9Z9nWM1PEgTyhUAvEOwP"
+    "3FqCN2CThbbiNlaRJyAJAgVBoBcITsLtGmTJySKHQ1fj5jYoKSgJAgVCIMwTgJtX8N2CvQG7xi8CL0AQkASBAiGQdb9Pwe02"
+    "XNT9Wj7gYoUCkiBQHgRCb2Ax8FuKGS60BOS7uB2VQZOEJEGgFAiEPfBM3CYpFq+3C7jPlXRnQioUkASBkiAQXuOyHom7PO/z"
+    "ywoFJEGgfAiEIcGFdPdMyAsCtorxdVxtQe05IG0z392OMremqhsEoDtceCawOWcI2D1+X15AvTU0iZdfVpxYZwic7iGQVzUi"
+    "SwiOAscF9yjV0M0Gt6LtWN/7nIvbpPIwtp3E0hQECoXAWT4cyCsxaPd3n8KA+vX6puNxO/a81MOwtgCPA5fj1r+X1UvUGQJf"
+    "IN8hQgsxTlEoUC/jn4sbemr1aBC9epxXfIKqSCMQBJy+keP92vv/PduvaJQG0O0HVy7q4SAW7FfBJowT7XvXCgKF3r/1yLeQ"
+    "XyUlg8Bp8gIGP+afExj/yA42Emt8t5WYHKzrEOFM3OSdPO7Xzne/cgGD7/rfNAXj7zWf/AZ5AoXdv93rfj4Uy2NvBRttWCYv"
+    "YDCNvwEcTXfzizbVc4frDAEzyJPJpwKx3dNdGehIAyBrPD+OGEcKAsXfvyUFr83xXt8DDhIEBs/1P5j4E0sEgXJWEe4KPEX8"
+    "mYJ2P1cpDBi83v87OSeQ6g6BawoyGjv/MuJvU2YweQ7YWaZTfZkhzsNN9MlrbnndIWAh1QUFuc4GgdtyuE9NDBogWcx4XgEG"
+    "UWcI2MSp9bjtz/IeSrNnuw/xt1ozmN0uAAxO/P9Ltt1KWhDIzwu4vOBQ4OuR79HCiXW4TVJBBUMq7f4vATaRz9ixILC9F/Ak"
+    "xdTet8q+c4FVkb0AO89Z8gKq7/5/reB4uK4QMLhuBQ4tqOc0w7w48v3Z1HDVChgAD+CeEgBQdwgUNafevIB5wJqIXoCdYxVu"
+    "yFFhQEVj/0XAxgLd/7pDwAzn3AJ7TrvGlTnkAtpoN6FKu//nl9T71xUCZQDAnudiXLnvWLDPJjW1p2CFZA3vdvJbQioIpAGA"
+    "0OO7M+J92TnuVghQzdh/JvBsie5/VSDQGgAA2LLsz0a8J2sz69FwYCXj/yMS6PmrAIE8hs+KBoA9wzl0txprEycH0AFOVB4g"
+    "X2PNCwDD/iWmFJq0gEsC4yt6p9pOYDRXAG/7Z9apcDvq+Ge7ETfqg3/O04WKnWOpPIDqAMB0tP+3ndg9pwKBDrBTxQ2/l9He"
+    "k0PbOjLRtiQA9FDLN4TDCoBMlSHAgBm/uesPRfRqwqXkQwJA+gBo+Je+G3BI4m5bKhAYFHX8s1sHPBYJcPYuPgTsqTCgGgAA"
+    "ODB4YSlLEIj/PAEejeSyh8vJlwgA1QHAAb4xdCrwwgSB+Ho8YvuykHJ/AaA6AFgcvLyq9FyCQJw8ALiKPmOR8gCdoFMRABIH"
+    "AEEIUEX3VRCIY6yrgdci5QHIAKCjx5wuAKzH3zsHWrcFgUoAoIGr7Ls6sle5sMB2IABMswHkkbEdEgQqIRsJWhupx7bnvoDq"
+    "T5gaaADYi5oB7BHZpVwL3CEIVAYA4Obwx3TZ9/BtS3mAxHMAuxBv8UYIgAu9MQ5RTHJREIgDgFjn2923LSlxAMwGZkX2ANb5"
+    "f/8ZWB4YpyCQrjZE7q1n+bYlJR4CzMYtBY4JgNeC8OJSQaASej8yAGYEANCzj6Q8qqzsTPxlm+sz0LrUf32JN85mgRDAX9+W"
+    "Ek8lxm0McEO25zGSwzvQbkEVAMDMHBr2G0Hj6iQEgekayegAt63Y2foG3SSglDAAYhbZsPNs7NGwUoDAt4LP09nB+2rhkqWD"
+    "5gU0gmcV+7zaLbgCAMijMW3t07uUBYG2v94FQU5gKj3kEG6hyyCGAzvl5AlIiQOgncNLb/VoTGVCwOYj7K4m1FdzIgPAyoRJ"
+    "iQNgNKf4b7w4sywIdHK8t6prQQ45hRGZbPoA2OINMOa5Z45jLGVCQMNR/d/Hwhy8wC16vPF7sdgvfhPxstt2zl0m8Xvh6MBy"
+    "ipsnIG0fAoYAiAXJEd+2lFdIFAAEANgcGQDzJ/m7gkAaHkAT2DcyADYHAJASBsD7wFuRSb1wkucTBMpVOG9/cSQA2Dt/i+7s"
+    "QinhEGAUeDNyg5osAASBNABwEPF383kjCC0VAiTqATR8DPhGpBdljWcfdmzarSBQbns6mG039ojRsfyFatSYrDUA7Hyx14If"
+    "gNsnfkcagCBQno6K+P6zK0K1PVjiHgDELwe1F1MrCikIFCur4HtkZPcf4AU93vQB0MkAoBEBAG3cnIJDpviZ6wiBkZLaUgdY"
+    "BHw0YvuyHn+N4v/qAOAlusNB05WNKx85zc9VBwiYEa4twVisLR3vw7WprpHIvjfLJawWANJXmLXfQJxtom3L699E8CqyW3OH"
+    "W4ZX/bDn9DIwNwcXfLI99e3+c8TYGt7azjoGd9HUwHoWj2Qa5nQbwVvEKTc+qBAwg1uRMcgiwT8HeDES+MO2sxJVYapECGDn"
+    "bAP/m3Hhp5sHmOfdy+muCx/EcCB0lW8ryf1vACfgtvBqRzJWazvPRgwppQIAAN394YjYED5DvKGlQYLAmP/8t3rPq4yttDvA"
+    "mZGgn21Lj8pUqyOj9ImBKzhdd9D+/kW668xj9DD9woHphi1FHiP+34d97B+zItOOuP974uZ/xHL/w9DmiBw7LCmnBjE/coMw"
+    "o/ysv0Yz4ue1hnVNpuG1IjfmWEfbf752YPyxF99MVrbs+0uRcj5Z6D/L+MvBpYQhcHfEJJud484ceoMQAhcCr/RojK1EjiwU"
+    "b6Kb9R8q6V03gYeIm1C1pObtGc9SqoCsV7iC+ENC7+JWmuVRJNLOtzdwuc9jbEms9x/DzbNYgUuKUqLxh+FejFCvF/D/PtOm"
+    "pBx66jwaRguXFf5dxGtZlZ9vAlfnlLgLzzkM/BVuu/NdE3BBR3CTfJ71IDTD71DOBBlLNv4cOIN4VZhsVGMT8BGf+ykjsSlN"
+    "Eyy7AqsixoYWk6/BDQvmNTYcM8eQZ+9bZlLMrv0xD6Y8ev8Yk7+kSbzE2LIx2/dwkzhiVXS1XmARcD7dobw8Pn8rCDOaCR2W"
+    "5W+V3CPac/88bsOOPIZQ76wIjKVx4sOziJsdtoa/yie/NEOsXE9vJfFnU1pbuTGAjd5xRcOA+bi53DHHh62xfT0DG6nYdzsL"
+    "t0gn9th/CIHrBYHqewExF4iEXsB6utWCNEmkHLi/mRMAQtALAhUHwCmRw4CwcdwmL6A0AMzFjUrkBQBBYEC0M/Ac8WeKjXmv"
+    "YpkgUBrgH80B7oLAAHoBV+WYLHoKN+TYVMMo/L2uoDs1uSMISFlZbH4Qblgwr4Zxrb+OZowVC4DTCvAABIEBgcBdOXgBFgq0"
+    "gJMVChSeC9gJN2VaEJAm7C2WEX/OeJiAegXYLwMdKf/3+pnAONuCgNTPC2gA95NPGS4730rc8lHlA4r17q4m7lCvIDCgvcWp"
+    "ObqL1vhuUShQCgSKrrEoCFSwoTSB3+cIAWsU3/DXVFKwmFyAICBN2gs4JUcAtING8QVBQBCQ0swF3JdjI7EKPiO4xUiCgCAg"
+    "JRYvHke+dfdstGEzcLogIAhI6YUC38+5gViIsZluyWpBQBCQEgkDPojb9z2PuQFZCIzgCn4agNQoBAEpAS/gywU0jjDZeFmP"
+    "BioJAlIJjcPKXK0soHG0AxDcRLfWvOYKCAJSiaEAwIdxVW7z3ogjHCL8La68uEICQUBKIBS4mOKmklqjeBE3JwF5A4KAVG4o"
+    "APCLAhtGeI3vArMH2BtoZA5BQBBIsoEupFtksoilpeF2W48BJwWfabjiDWSI/kOezRJBJwhI44YCJwBbKW5pabYB3orb476q"
+    "IOi1YcgsXAHPuT3CnKYgIAikIuuxvkqxS0s7mQTkOtxw4byKgKDR4/N9HPgWLtm5Gle9dy3w37gJWKcHxj8kCAgCqXkCy0uA"
+    "QLYR/tknJ3fPuNYp5AnCYdTwe3+D26tvMs/tD8DflmgEgoA0bsP+WUkQaGca4mrchqRLSoylG32MHuADwD8AD7B9fQTzbOxo"
+    "Bd+337s6cw1BQEoiKTgHeLAkCPQCwTu4uoaf8/F0Lze8GaEhNQLDGO4Tp8/BFVdZAbw2zmeeyADsd78nT0AQSElDQe/2RIkQ"
+    "MKPKXnuNN5rPA3tPcB/DmSPc7DP7/cY45zkAOM8b/eoeDbk1zXu7OfBsBAEpGQjsCzxdMgSyFYjD72/AbWX9beAc4HDcvIKp"
+    "NqJhYE/gWNwCppuBh4CNfYw3xmjJaAJGIAiU8MCrAIE2buXgL4Ej/Msqe1mvjRwMsX0WfdS75Wtwmff1/tiAW5psQ5xNXFnt"
+    "OcAC3DyIhR54i3GjEFn3vx38bez31/LnXQ5c6u/LDKTo8K/tjfGS4HPlrRTuX+ohe/kLS84JTGabstgTmMbIt3BKij2hPAGp"
+    "bzgwF/gpxdahn2o1olZgwKNB0q0VHOHPR4Ofl3lfgoAgkDQEhoDr2H6Zrw5BQBCoQd7CXsRFuGnDRTYMQUAQkBKAQLjd2POJ"
+    "hwSCgCAg5Zgc3Bc3/bUjb0AQEATqCQGArwFvyxsQBASB+iUHrWEsxU3KyU5w0SEICAI18ga+glvWu6Pz43UIAoJAxb0BeyGL"
+    "6G4+YjP3BAJBQBComTewDLibqa2Y0yEICAIVVXbzj1OB+3uAQMlCQUAQGHBvIHwxpwH30rt4hgxbEBAEagKCk3AFPjaRzxJb"
+    "QUAQkCoAgoOBq4Bn2L5QaBVhYKHNVIuECAKCQG1GDMIcwS64nYJ+ALxK76IZKeYMwlp/vRq8ICAISBOAIFtgZD5wNq781ir6"
+    "V9EpevluexIG/y5wD/Al4IYaGoEgIE254fSqujsbN5R4BfBrXHWf8fYXyK7tz1bmnczRq15Av558BHgWuB04n+6mp9TYCAQB"
+    "KRcYgCvfdSKubNQPgUdw5b6KcLVHcTMcVwK34GoGLsWVFst+/hk1NwJBYBIPSJrcc7LGZEaeTSouwO0bsMj3wIuBvfz398Bt"
+    "LjILmBk0Bnv+ofcwgqsbuAG3m89fvMG/gKsxuNp//Xaf5CZBOBJ+9rrW2FONQSm3nmWYibfVGvK98zxcYdNDfI99NPAJfxzt"
+    "v3cwbmnzbh4UEwG6GXyGhnpC3b9UvodgRtkkzp57vc7ZkBHo/qXqAcIa4XhHg/y26BIEBAFJMBIEBAFJEBAEBAFJEBAEBAFJ"
+    "EBAEBAFJEBAEBAFJEBAEir7/a/31m2qOkiBQTwhc7q8/rOYoCQL1gYAVoekA58gTkASB+kHAVoy+CRwU3L8kCQI1uX+7xn10"
+    "V6IqKSgJAjWCgIUCX1QoIAkC9YOAhQIv4apSNRQKSIJAvSBg5/8XeQGSIFA/CJgX8Kr3AlAuQBIE6gUBO/c/+WtqboAkCNQI"
+    "AlZ+/r/QaIAkCNQSArbBy1HB/UqSIFATCNiQ4FUKAyRBoH4QsPM9SH5l4iRJEEj0/q28+0a6m70oDJAEgUQhkMc2bLYPxRn+"
+    "GpoTIAkCCULADPPOyPdveYB/VR5AEgTS9wTmAk8Tb1dmu7f/UAggCQJpQ8C8gE/htniLAQA7xx+CZ6tkoCQIJA6BH0W6dwPA"
+    "y7hdqgUASRBIGAI2a++TdOf0xxgJ2ATsJwBIgkDaELDrzAD+FCEXYAAYAT6iPIAkCKQPAbvnuyLcczuAyDECgCQIpA8BywPc"
+    "xrZDedMFwHECgCQIpA8BA8AdkQHwCQFAEgSq4wk8EDEHMAocIQBIgkDaELDzHojL3IdGPB0AvA8sCZ6jJAkCCULApupeEene"
+    "DACvA7sLAJIgkC4E7Fx7Aa95453ubED7+z/ihhYFAEkQSBQC1vv/KOL92Dl+JeOXBIF0IWDGfxHxFgKFIwjLM9eRJEEgBwgM"
+    "TcP4z/IGG2MKcDYEuFAAkASB/CBwQw+DnkzMb2P+ZwObveG3iV8b8GPBNSVJEMgBAj+hm2lvjmNsjQwkLg5c9ZjGb73//wAz"
+    "lQOQBIH8IfAk8Nd9evpsOa79gB8Ghp9Hz9/GTSkGlQOTBIFCINAB/h1YBuzUAwYHAVcCa9l2K688tgjrAKfnBQC5E1KqEGh4"
+    "o7oeuMQbQxE9YDvj+v8JeAZ4x8NgiY/Hd/U/z+tzdfwzWAN8FFcZuOG/L0nyBAr0Bsbbuivv6/+b3H9JECgHAuaGj/l4PPYQ"
+    "33jTf9u4+f+HBqGHJAkCJUCg6MPu78cyfkmqFwRs/cAWH/sLAJJUIwjYPd2o2F+S6gUByy+8BOyJNgSVpNpAoE13NuGZ6v0l"
+    "qV4QMOO/XsYvSfWCgBn/vbg5/025/pI0dQi0K2T8I/7fx33cj4xfkqYGgWsDCLSoTs//BLCvvwcN+UnSFCBgMfOVTH46b5nZ"
+    "fvtsdwc9v4xfkiJA4FxcFd3UQoJ2BkrX0V3nL+OXpAgyCBwC3ENxi3cmO8TXAV7AlQ/LhjCSJEWEAMAXvcF1SsgPZA1/C670"
+    "2F7B51TCT5JyUFjld0/gcuBFtk/CxVzdZ/P4RzOQeR+3sOfjfSAlSVIB3sAC4B+BB9k+QWiGOxZAYaIjXCrcK+G4CrgGODzz"
+    "eZLp9eV+SHWQxdmt4P/HACcDJ+E23Zwd4TpjwP/hNgX9FbASV8mHIM5vp/ZgJKlOIGh6Qw2/twg4EliKK8CxP25cfh6uDFgY"
+    "Tlhcvwm3/dfLwPO4YqJP4Cr4bs30+J3UDF8AkJQjcMdYn7BhF1yJ8N3818PeiLf6Xn2Dh8DoOGGH5RaSJqIkyTPo9vLtHeyt"
+    "Gz0MvlOlG5ckqb9d9LORTuZfSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZIkSZKk"
+    "Ker/AaktjUWhb8d4AAAAAElFTkSuQmCC"
+)
 
 # 加入專案根目錄到 Python 路徑
 sys.path.insert(0, str(APP_ROOT))
@@ -2491,14 +2613,156 @@ class MainWindow(QMainWindow):
     
 
 
+def load_application_icon():
+    """從可用資源載入圖示，直接確認能解碼，而不只檢查 QIcon.isNull()。"""
+    import base64
+
+    filenames = ("tool.ico", "tool.png") if sys.platform == "win32" else ("tool.png", "tool.ico")
+    for root in dict.fromkeys((RESOURCE_ROOT, APP_ROOT)):
+        for name in filenames:
+            path = root / "assets" / name
+            if not path.is_file():
+                continue
+            icon = QIcon(str(path))
+            if not icon.pixmap(32, 32).isNull():
+                return icon
+
+    pixmap = QPixmap()
+    if pixmap.loadFromData(base64.b64decode(_EMBEDDED_ICON_PNG), "PNG") and not pixmap.isNull():
+        return QIcon(pixmap)
+    if sys.stderr is not None:
+        print("[程式圖示] 無法載入圖示資源及內建圖示。", file=sys.stderr)
+    return QIcon()
+
+
+def _write_windows_icon(icon, path):
+    """從已成功載入的 Qt 圖示產生原生 ICO，不需要額外的 Pillow 依賴。"""
+    import struct
+    from PyQt5.QtCore import QBuffer, QIODevice
+
+    frames = []
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        pixmap = icon.pixmap(size, size)
+        if pixmap.isNull():
+            continue
+        buffer = QBuffer()
+        if not buffer.open(QIODevice.WriteOnly):
+            continue
+        if pixmap.save(buffer, "PNG"):
+            frames.append((pixmap.width(), pixmap.height(), bytes(buffer.data())))
+        buffer.close()
+
+    if not frames:
+        raise OSError("無法產生 Windows ICO")
+    offset = 6 + 16 * len(frames)
+    entries = []
+    for width, height, payload in frames:
+        entries.append(struct.pack("<BBBBHHII", width % 256, height % 256, 0, 0, 1, 32,
+                                   len(payload), offset))
+        offset += len(payload)
+    path.write_bytes(struct.pack("<HHH", 0, 1, len(frames)) +
+                     b"".join(entries) + b"".join(payload for _, _, payload in frames))
+
+
+def _set_native_windows_icon(window, icon):
+    """額外設定 Win32 大、小視窗圖示；返回本程式擁有的 HICON，供結束時釋放。"""
+    if sys.platform != "win32" or icon.pixmap(32, 32).isNull():
+        return None
+
+    import ctypes
+    from ctypes import wintypes
+    import tempfile
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    load_image = user32.LoadImageW
+    load_image.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                           ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    load_image.restype = wintypes.HANDLE
+    send_message = user32.SendMessageW
+    send_message.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+    send_message.restype = ctypes.c_ssize_t
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+
+    hwnd = int(window.winId())
+    handles = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="videotoolbox-icon-") as temp:
+            ico_path = Path(temp) / "tool.ico"
+            _write_windows_icon(icon, ico_path)
+            # ICON_BIG=1, ICON_SMALL=0；IMAGE_ICON=1, LR_LOADFROMFILE=0x10。
+            for kind, cx, cy in ((1, 11, 12), (0, 49, 50)):
+                handle = load_image(None, str(ico_path), 1,
+                                    user32.GetSystemMetrics(cx),
+                                    user32.GetSystemMetrics(cy), 0x0010)
+                if not handle:
+                    continue
+                handles.append((kind, handle))
+                send_message(hwnd, 0x0080, kind, handle)  # WM_SETICON
+        if not handles and sys.stderr is not None:
+            print("[工作列圖示] Windows 原生圖示載入失敗，保留 Qt 圖示。", file=sys.stderr)
+    except Exception as exc:
+        if sys.stderr is not None:
+            print(f"[工作列圖示] 原生圖示設定失敗：{exc}", file=sys.stderr)
+    return user32, hwnd, handles
+
+
+def _release_native_windows_icon(state):
+    if state is None:
+        return
+    user32, hwnd, handles = state
+    for kind, handle in handles:
+        # 僅移除及釋放自己建立的 HICON，不釋放 Qt 或系統擁有的圖示。
+        if user32.IsWindow(hwnd) and user32.SendMessageW(hwnd, 0x007F, kind, 0) == handle:
+            user32.SendMessageW(hwnd, 0x0080, kind, 0)
+        user32.DestroyIcon(handle)
+
+
 def main():
     """主程式入口"""
     # 使用 Qt 自動選擇的原生桌面平台插件（Windows：windows）。
+    # 設定固定 AppUserModelID，讓 Windows 工作列識別本程式，而非 Python。
+    # 必須在建立 QApplication 或顯示任何視窗之前執行。
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            set_app_id = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+            set_app_id.argtypes = [ctypes.c_wchar_p]
+            set_app_id.restype = ctypes.c_long
+            result = set_app_id("VideoToolbox.Desktop")
+            if result < 0 and sys.stderr is not None:
+                print(f"[工作列圖示] 設定 AppUserModelID 失敗：0x{result & 0xFFFFFFFF:08X}", file=sys.stderr)
+        except (OSError, AttributeError) as exc:
+            # 即使 Shell API 無法使用，也不要因此阻止程式啟動。
+            if sys.stderr is not None:
+                print(f"[工作列圖示] 設定 AppUserModelID 失敗：{exc}", file=sys.stderr)
 
     app = QApplication(sys.argv)
+    icon = load_application_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     window = MainWindow()
+    if not icon.isNull():
+        window.setWindowIcon(icon)
     window.show()
-    sys.exit(app.exec_())
+
+    native_icon_state = None
+    if sys.platform == "win32":
+        try:
+            native_icon_state = _set_native_windows_icon(window, icon)
+        except Exception as exc:
+            if sys.stderr is not None:
+                print(f"[工作列圖示] 原生圖示設定失敗：{exc}", file=sys.stderr)
+    try:
+        exit_code = app.exec_()
+    finally:
+        _release_native_windows_icon(native_icon_state)
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
