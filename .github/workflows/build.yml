@@ -14,6 +14,12 @@ on:
 permissions:
   contents: read
 
+# Python 子程序在 Windows Actions 的 stdout/stderr 是重導向管線；
+# 明確保證 UTF-8，避免中文日誌使來源版自我檢查提前終止。
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8:backslashreplace'
+
 jobs:
   build:
     name: Build ${{ matrix.platform }}
@@ -39,6 +45,16 @@ jobs:
     steps:
       - name: Checkout source code
         uses: actions/checkout@v6
+
+      - name: Verify required icon assets and licenses
+        shell: bash
+        run: |
+          for path in assets/tool.png assets/tool.ico assets/LICENSE-tabler-icons.txt; do
+            if [ ! -s "$path" ]; then
+              echo "::error file=$path::Missing required tracked packaging file: $path"
+              exit 1
+            fi
+          done
 
       - name: Set up Python
         uses: actions/setup-python@v6

@@ -20,6 +20,10 @@ def run_test(command, report, cwd, frozen):
     report.unlink(missing_ok=True)
     env = os.environ.copy()
     env["QT_QPA_PLATFORM"] = "offscreen"
+    # capture_output=True 使 Windows 子程序的 stdout/stderr 變成管線。
+    # 即使在本地、未由 GitHub Actions 啟動，也使用一致的 UTF-8。
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8:backslashreplace"
     if frozen:
         for key in ("PYTHONPATH", "PYTHONHOME", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
             env.pop(key, None)
@@ -42,8 +46,9 @@ def run_test(command, report, cwd, frozen):
 
 def main():
     # GitHub Windows 預設控制台編碼可能無法列印中文報告。
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--source", action="store_true")

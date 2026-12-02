@@ -9,6 +9,26 @@ import sys
 import os
 
 
+# GitHub Actions 與其他重導向管線在 Windows 可能使用 cp1252，
+# 須在任何中文日誌（包含 ONNX 預載入）之前設定。
+# --windowed 打包的應用程式可能沒有 stdout/stderr；不更動其狀態。
+def _configure_console_output():
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            # 保留真實互動式終端機的編碼；管線、檔案及 CI 一律 UTF-8。
+            if stream.isatty():
+                stream.reconfigure(errors="backslashreplace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+
+
+_configure_console_output()
+
+
 # Windows：在 Qt 或其他原生 Python 擴充載入前，優先初始化 ONNX Runtime。
 # 原始碼模式使用已安裝的系統 CRT；免安裝版使用 PyInstaller 隨附的 CRT。
 # 保留 DLL 物件直到程式結束，避免重新找尋到其他版本的同名 DLL。

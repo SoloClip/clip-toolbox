@@ -59,7 +59,10 @@ curl --fail --location --retry 3 --connect-timeout 20 --max-time 600 \
   'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin' \
   -o "$stage/fixtures/ggml-tiny.bin"
 printf 'bd577a113a864445d4c299885e0cb97d4ba92b5f  ggml-tiny.bin\n' | (cd "$stage/fixtures" && shasum -a 1 -c -)
-curl --fail --location --retry 3 --connect-timeout 20 --max-time 120 \
-  'https://huggingface.co/ggml-org/silero-vad/resolve/main/ggml-silero-v5.1.2.bin' \
+# 與 subtitle.py 使用同一個官方 Silero v5.1.2 模型，固定至已知 commit。
+# 舊的 ggml-org/silero-vad repo URL 並不是本模型的目前來源。
+echo 'Downloading verified Silero VAD v5.1.2 fixture...'
+curl --fail --show-error --location --retry 3 --retry-all-errors --connect-timeout 20 --max-time 120 \
+  'https://huggingface.co/ggml-org/silero-v5.1.2/resolve/60cbe3094451f5bb86ecd0307c814356da24cdf6/ggml-silero-v5.1.2.bin' \
   -o "$stage/fixtures/ggml-silero-v5.1.2.bin"
 printf '29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf  ggml-silero-v5.1.2.bin\n' | (cd "$stage/fixtures" && shasum -a 256 -c -)
