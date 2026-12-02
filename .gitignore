@@ -34,3 +34,4 @@ Thumbs.db
 build/
 dist/
 *.part
+.offline-markdown-preview/remote-images/6b28b2ddaf5dc7d0f202f4ff.svg

@@ -2,7 +2,9 @@
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
-一套以 **PyQt5** 製作的桌面影音工具，把常用的影片處理流程整合在同一個視窗：**下載 → 剪輯 → 字幕轉錄 → 語音／背景音樂分離**。
+一個**完全免費**且開源的剪輯工具箱，內含下載影片、剪輯影片(掐頭去尾)、背景音樂分離、AI生成字幕
+
+本程式以Windows+NVIDIA GPU測試為主，其他平台或硬體有問題歡迎[回報](https://github.com/SoloClip/clip-toolbox/issues/new)，有任何建議也可以提出
 
 所有核心工作都由本機執行：下載使用 [yt-dlp](https://github.com/yt-dlp/yt-dlp)、剪輯使用 [FFmpeg](https://ffmpeg.org/)、字幕使用 [whisper.cpp](https://github.com/ggml-org/whisper.cpp)、語音分離使用 ONNX Runtime。下載影片、工具、模型及版本查詢需要連網；剪輯、字幕轉錄與語音分離皆在本機處理，不需要將選取的本機影音檔案上傳至雲端服務。
 
@@ -13,7 +15,7 @@
 | 分頁 | 功能 | 底層工具 |
 |------|------|----------|
 | 🏠 首頁 | 顯示歡迎畫面；若 yt-dlp 或 FFmpeg 缺少，會顯示工具狀態 | — |
-| 📥 下載影片 | 貼上 YouTube 影片／播放清單網址，選擇畫質後下載 | yt-dlp、FFmpeg |
+| 📥 下載影片 | 貼上影片／播放清單網址，選擇畫質後下載，[支援的網站一覽](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)| yt-dlp、FFmpeg |
 | ✂️ 剪輯影片 | 拖曳時間軸選取區段，預覽影格，用 CPU 或 GPU 重新編碼輸出 | FFmpeg |
 | 📝 字幕轉錄 | 將影片／音訊的語音辨識為字幕檔 | whisper.cpp、Silero VAD、OpenCC |
 | 🎵 語音分離 | 將語音與背景音樂／環境音分離成兩個音訊檔 | Inworld Voice Isolator (ONNX) |
