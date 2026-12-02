@@ -207,8 +207,10 @@ jobs:
               if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Not PE: $Path" }
               $stream.Position = 0x3C
               $stream.Position = $reader.ReadInt32()
-              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne $peMachine) {
-                throw "Wrong native PE architecture: $Path"
+              if ($reader.ReadUInt32() -ne 0x4550) { throw "Invalid PE signature: $Path" }
+              $actualMachine = $reader.ReadUInt16()
+              if ($actualMachine -ne $peMachine) {
+                throw ("Wrong native PE architecture: {0} (expected 0x{1:X4}, actual 0x{2:X4})" -f $Path, $peMachine, $actualMachine)
               }
             } finally { $stream.Dispose() }
           }
@@ -264,8 +266,10 @@ jobs:
           Write-Host "Selected CRT version: $($selected.Version)"
           Write-Host "Source: $crtDir"
 
-          # 確保基本 CRT 檔案存在；複製該正式 CRT 目錄內的完整 DLL 集合。
-          $required = @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+          # 原生 ARM64 不需要供 x64/ARM64EC 相容層使用的 vcruntime140_1.dll。
+          # x64 維持原本的完整 CRT 封裝及驗證。
+          $required = @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll')
+          if ($crtArch -eq 'x64') { $required += 'vcruntime140_1.dll' }
           foreach ($name in $required) {
             if (-not (Test-Path -LiteralPath (Join-Path $crtDir $name) -PathType Leaf)) {
               throw "Missing required native CRT DLL: $name"
@@ -273,6 +277,15 @@ jobs:
           }
 
           $dlls = @(Get-ChildItem -LiteralPath $crtDir -Filter '*.dll' -File)
+          if ($crtArch -eq 'arm64') {
+            # 只排除這個非原生相容性 DLL；其餘 CRT 仍必須通過 ARM64 PE 驗證。
+            $dlls = @($dlls | Where-Object { $_.Name -ne 'vcruntime140_1.dll' })
+            $obsolete = Join-Path $dist 'vcruntime140_1.dll'
+            if (Test-Path -LiteralPath $obsolete -PathType Leaf) {
+              Remove-Item -LiteralPath $obsolete -Force
+            }
+            Write-Host 'Skipping vcruntime140_1.dll: not required by native ARM64.'
+          }
           if ($dlls.Count -eq 0) {
             throw 'No CRT DLLs found.'
           }

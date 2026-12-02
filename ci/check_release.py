@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import locale
 import os
+import platform
 import subprocess
 import sys
 import tarfile
@@ -44,6 +45,14 @@ def run_test(command, report, cwd, frozen):
     print("PASS: process exited successfully and reported SELF_TEST_OK")
 
 
+def required_windows_crt(machine: str) -> tuple[str, ...]:
+    required = ("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll")
+    # 原生 ARM64 不依賴 x64/ARM64EC 相容層的 vcruntime140_1.dll。
+    if machine.lower() not in ("arm64", "aarch64"):
+        required += ("vcruntime140_1.dll",)
+    return required
+
+
 def main():
     # GitHub Windows 預設控制台編碼可能無法列印中文報告。
     for stream in (sys.stdout, sys.stderr):
@@ -80,7 +89,7 @@ def main():
             if not path.is_file():
                 raise SystemExit(f"Missing package file: {path}")
         if os.name == "nt":
-            for name in ("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+            for name in required_windows_crt(platform.machine()):
                 if not (package / name).is_file():
                     raise SystemExit(f"Missing Windows app-local CRT: {name}")
         elif not os.access(executable, os.X_OK):
