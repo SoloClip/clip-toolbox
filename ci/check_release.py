@@ -21,25 +21,64 @@ def run_test(command, report, cwd, frozen):
     report.unlink(missing_ok=True)
     env = os.environ.copy()
     env["QT_QPA_PLATFORM"] = "offscreen"
-    # capture_output=True 使 Windows 子程序的 stdout/stderr 變成管線。
+    # 子程序標準輸出寫入診斷檔案。
     # 即使在本地、未由 GitHub Actions 啟動，也使用一致的 UTF-8。
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8:backslashreplace"
     if frozen:
         for key in ("PYTHONPATH", "PYTHONHOME", "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
             env.pop(key, None)
+    # 直接將 stdout/stderr 寫入檔案，避免子程序繼承 pipe handle 後，
+    # communicate() 即使主程式已結束也無法收到 EOF。
+    startup = report.with_suffix(".startup.log")
+    output = report.with_suffix(".process.log")
+    startup.unlink(missing_ok=True)
     result = None
-    try:
-        result = subprocess.run([*map(str, command), "--self-test", str(report)],
-                                cwd=cwd, env=env, timeout=300, capture_output=True)
-    finally:
-        if result:
-            print(result.stdout.decode("utf-8", errors="replace"))
-            print(result.stderr.decode("utf-8", errors="replace"))
-        if report.is_file():
-            print(report.read_text(encoding="utf-8", errors="replace"))
-    if not result or result.returncode != 0:
-        raise SystemExit(f"Self-test process failed: {None if result is None else result.returncode}")
+    timed_out = False
+    with output.open("wb") as process_log:
+        if os.name == "nt":
+            # CI 不應等待 Windows 系統錯誤對話框（例如 DLL 載入失敗）。
+            # 子程序會繼承父程序 error mode；啟動後恢復父程序設定。
+            import ctypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.GetErrorMode.restype = ctypes.c_uint
+            kernel.SetErrorMode.argtypes = [ctypes.c_uint]
+            kernel.SetErrorMode.restype = ctypes.c_uint
+            old_mode = kernel.GetErrorMode()
+            kernel.SetErrorMode(old_mode | 0x0001 | 0x0002 | 0x8000)
+        try:
+            process = subprocess.Popen([*map(str, command), "--self-test", str(report)],
+                                       cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=process_log, stderr=subprocess.STDOUT)
+        finally:
+            if os.name == "nt":
+                kernel.SetErrorMode(old_mode)
+        try:
+            result = process.wait(timeout=300)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            if os.name == "nt":
+                # 清理此測試啟動的 FFmpeg / Whisper 等子程序，不影響其他工作。
+                try:
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                   stdout=process_log, stderr=subprocess.STDOUT,
+                                   timeout=15, check=False)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=15)
+    for path in (startup, output, report):
+        print(f"--- {path.name} ---", flush=True)
+        if path.is_file():
+            print(path.read_text(encoding="utf-8", errors="replace"), flush=True)
+        else:
+            print("(not created)", flush=True)
+    if timed_out:
+        raise SystemExit("Self-test timed out after 300 seconds; see startup/process/self-test logs above.")
+    if result != 0:
+        detail = f" (0x{result & 0xffffffff:08X})" if os.name == "nt" and result is not None else ""
+        raise SystemExit(f"Self-test process failed: {result}{detail}")
     if not report.is_file() or "SELF_TEST_OK" not in report.read_text(encoding="utf-8"):
         raise SystemExit("Self-test report is missing or incomplete")
     print("PASS: process exited successfully and reported SELF_TEST_OK")

@@ -267,6 +267,7 @@ def check_macos_whisper(module, root, ffmpeg):
         for key in ("WHISPER_CPP_CPU_EXECUTABLE", "WHISPER_CPP_EXECUTABLE"):
             os.environ.pop(key, None)
         require(service._binary("cpu") == expected.resolve(), "未選取隨程式封裝的 CLI")
+        print("START: bundled Whisper.cpp --help", flush=True)
         media_command(expected, "--help")
         fixtures = os.environ.get("VIDEOTOOLBOX_MAC_WHISPER_FIXTURES")
         if not fixtures:
@@ -280,7 +281,12 @@ def check_macos_whisper(module, root, ffmpeg):
         audio = root / "字幕測試.wav"
         shutil.copyfile(fixtures / "audio.wav", audio)
         events = []
-        service.set_progress_callback(lambda progress, message, state: events.append((progress, message, state)))
+
+        def record_progress(progress, message, state):
+            events.append((progress, message, state))
+            print(f"Whisper [{state}] {progress}%: {message}", flush=True)
+
+        service.set_progress_callback(record_progress)
         config = SubtitleConfig(source=str(audio), language="en", model="tiny",
                                 output_format="all", traditional=False, vendor="cpu", vad=True)
         # 直接走應用程式真實轉錄流程：FFmpeg、模型雜湊、VAD、Whisper、字幕輸出。
@@ -306,6 +312,7 @@ def run(module, args):
         with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
             try:
                 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+                print("START: QApplication", flush=True)
                 from PyQt5.QtWidgets import QApplication
                 app = QApplication(["VideoToolbox self-test"])
                 app.setQuitOnLastWindowClosed(False)
@@ -318,12 +325,18 @@ def run(module, args):
                 require(ffmpeg, "測試需要 FFmpeg：請安裝到 PATH 或專案 bin/ffmpeg")
                 with tempfile.TemporaryDirectory(prefix="VideoToolbox 測試 ") as tmp:
                     root = Path(tmp)
+                    print("START: ONNX Runtime", flush=True)
                     check_onnx(root)
+                    print("START: OpenCC", flush=True)
                     check_opencc()
+                    print("START: subtitle formats", flush=True)
                     check_subtitles(root / "字幕")
+                    print("START: GUI and preferences", flush=True)
                     check_gui(module, root / "介面", app)
+                    print("START: FFmpeg and media editing", flush=True)
                     check_media(module, root / "媒體", ffmpeg)
                     if (sys.platform == "darwin" or (os.name == "nt" and platform.machine().lower() in ("arm64", "aarch64"))) and getattr(sys, "frozen", False):
+                        print("START: bundled Whisper.cpp inference and VAD", flush=True)
                         check_macos_whisper(module, root / "Whisper", ffmpeg)
                 print("SELF_TEST_OK")
                 return 0

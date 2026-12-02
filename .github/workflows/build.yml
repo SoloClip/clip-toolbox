@@ -176,7 +176,12 @@ jobs:
             extra+=(--add-binary "$stage/whisper-cli.exe:bin/whisper.cpp/cpu"
                     --add-data "$stage/licenses:bin/whisper.cpp/cpu/licenses")
           fi
-          python -m PyInstaller --noconfirm --clean --onedir --contents-directory . --name VideoToolbox "${extra[@]}" main.py
+          entry=main.py
+          if [ "$RUNNER_OS" = "Windows" ] && [ "$RUNNER_ARCH" = "ARM64" ]; then
+            # --windowed 的 stdout/stderr 預設為 None；在原生擴充匯入前建立診斷日誌。
+            entry=launcher.py
+          fi
+          python -m PyInstaller --noconfirm --clean --onedir --contents-directory . --name VideoToolbox "${extra[@]}" "$entry"
           if [ "$RUNNER_OS" = "macOS" ]; then
             test "$(lipo -archs dist/VideoToolbox/VideoToolbox)" = "$(uname -m)"
           fi
