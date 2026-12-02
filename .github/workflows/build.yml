@@ -35,10 +35,11 @@ jobs:
             architecture: x64
             python: "3.14.3"
 
+          # 使用 Runner 已快取的 Python 3.14.x，避免重新安裝較舊的 3.14.3。
           - os: windows-11-vs2026-arm
             platform: Windows-arm64
             architecture: arm64
-            python: "3.14.3"
+            python: "3.14"
 
           - os: ubuntu-24.04
             platform: Linux-x64
@@ -74,6 +75,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           architecture: ${{ matrix.architecture }}
+          check-latest: false
 
       - name: Verify native Python architecture
         shell: bash
