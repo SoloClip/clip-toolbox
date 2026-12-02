@@ -28,10 +28,47 @@ try {
     }
     Write-Host "Verified Whisper.cpp v1.9.6 commit: $commit"
 
-    Invoke-Checked cmake @('-S',$src,'-B',$build,'-G','Visual Studio 18 2026','-A','ARM64','-DCMAKE_BUILD_TYPE=Release',
+    # Whisper.cpp's upstream Windows ARM64 CPU release uses LLVM + Ninja.
+    # Load the matching native ARM64 Visual Studio SDK/library environment first.
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere.exe not found.' }
+    $vsPath = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath | Select-Object -First 1)
+    if ($LASTEXITCODE -ne 0 -or -not $vsPath) { throw 'Visual Studio ARM64 C++ toolset not found.' }
+    $vcvars = Join-Path $vsPath 'VC/Auxiliary/Build/vcvarsall.bat'
+    if (-not (Test-Path -LiteralPath $vcvars)) { throw 'vcvarsall.bat not found.' }
+
+    $envScript = Join-Path $temp 'load-arm64-env.cmd'
+    @(
+        '@echo off',
+        ('call "{0}" arm64 >nul' -f $vcvars),
+        'if errorlevel 1 exit /b 1',
+        'set'
+    ) | Set-Content -LiteralPath $envScript -Encoding ascii
+    $nativeEnvironment = & cmd.exe /d /c call $envScript
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to initialize Visual Studio ARM64 build environment.' }
+    foreach ($entry in $nativeEnvironment) {
+        if ($entry -match '^([^=]+)=(.*)$') {
+            [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+        }
+    }
+    if ($env:VSCMD_ARG_TGT_ARCH -ne 'arm64') { throw 'Visual Studio target architecture is not ARM64.' }
+
+    $toolchain = Join-Path $src 'cmake/arm64-windows-llvm.cmake'
+    if (-not (Test-Path -LiteralPath $toolchain)) { throw 'Upstream ARM64 LLVM toolchain missing.' }
+    Get-Command ninja -ErrorAction Stop | Out-Null
+    Get-Command clang -ErrorAction Stop | Out-Null
+    Invoke-Checked clang @('--version')
+    Invoke-Checked ninja @('--version')
+
+    # Portable CPU binary: never enable GGML_NATIVE for a distributable package.
+    # Explicit ARMv8-A baseline, and static linking (no external ggml/whisper DLL).
+    Invoke-Checked cmake @('-S',$src,'-B',$build,'-G','Ninja Multi-Config',
+        "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
+        '-DCMAKE_CONFIGURATION_TYPES=Release',
         '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded','-DBUILD_SHARED_LIBS=OFF',
-        '-DGGML_BACKEND_DL=OFF','-DGGML_NATIVE=OFF','-DGGML_OPENMP=OFF','-DGGML_BLAS=OFF',
-        '-DGGML_CCACHE=OFF','-DGGML_METAL=OFF','-DWHISPER_COREML=OFF',
+        '-DGGML_BACKEND_DL=OFF','-DGGML_NATIVE=OFF','-DGGML_CPU_ARM_ARCH=armv8-a',
+        '-DGGML_CPU_ALL_VARIANTS=OFF','-DGGML_OPENMP=OFF','-DGGML_BLAS=OFF',
+        '-DGGML_CCACHE=OFF','-DGGML_METAL=OFF','-DWHISPER_COREML=OFF','-DWHISPER_SDL2=OFF',
         '-DWHISPER_BUILD_TESTS=OFF','-DWHISPER_BUILD_EXAMPLES=ON','-DWHISPER_BUILD_SERVER=OFF')
     Invoke-Checked cmake @('--build',$build,'--config','Release','--target','whisper-cli','--parallel','3')
     $cli = Join-Path $build 'bin/Release/whisper-cli.exe'
