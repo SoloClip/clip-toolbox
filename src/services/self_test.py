@@ -128,17 +128,73 @@ def check_gui(module, root, app):
             require(index >= 0, "缺少 WebVTT")
             window.subtitle_format_combo.setCurrentIndex(index)
             window._save_preferences()
+            prefs = window._read_preferences()
+            for field, folder in window._DEFAULT_OUTPUT_SUBDIRS.items():
+                require(prefs[field] == f"output/{folder}", f"預設輸出路徑沒有以相對形式保存：{field}")
+            # 自訂輸出即使碰巧符合標準資料夾結構，也不能被新版重新猜成預設。
+            custom = root / "自訂輸出" / "VideoToolbox" / "output" / "clips"
+            window.output_path_input.setText(str(custom))
+            window._save_preferences()
+            require(window._read_preferences()["output_path_input"] == str(custom),
+                    "自訂輸出沒有保存絕對路徑")
         finally:
             window.close()
             app.processEvents()
 
-        reopened = create()
-        try:
-            require(reopened.subtitle_format_combo.currentData() == "vtt", "重開視窗未還原設定")
-        finally:
-            reopened.close()
-            app.processEvents()
+        # 模擬免安裝版從原目錄搬移到新目錄，仍使用同一份使用者設定。
+        moved = root / "新版 程式"
+        with patch.object(module, "APP_ROOT", moved), \
+                patch.object(module, "BIN_DIR", moved / "bin"), \
+                patch.object(module, "OUTPUT_DIR", moved / "output"):
+            reopened = create()
+            try:
+                require(reopened.subtitle_format_combo.currentData() == "vtt", "重開視窗未還原設定")
+                for field, folder in reopened._DEFAULT_OUTPUT_SUBDIRS.items():
+                    expected = custom if field == "output_path_input" else moved / "output" / folder
+                    require(Path(getattr(reopened, field).text()) == expected,
+                            f"搬移程式後輸出設定不正確：{field}")
+                require(reopened.downloader.download_dir == moved / "output" / "downloads",
+                        "下載服務仍指向舊路徑")
+                require(reopened.subtitle.output_dir == moved / "output" / "subtitle",
+                        "字幕服務仍指向舊路徑")
+                require(reopened.separator.output_dir == moved / "output" / "separation",
+                        "語音分離服務仍指向舊路徑")
+                require(not custom.exists(), "還原設定時不應建立尚未使用的自訂目錄")
+            finally:
+                reopened.close()
+                app.processEvents()
+
+            # 模擬舊版只存絕對路徑：共同的舊程式 output 結構應遷移為預設。
+            old_app = root / "舊版程式"
+            legacy = {
+                field: str(old_app / "output" / folder)
+                for field, folder in module.MainWindow._DEFAULT_OUTPUT_SUBDIRS.items()
+            }
+            legacy_custom = root / "其他自訂位置" / "output" / "clips"
+            legacy["output_path_input"] = str(legacy_custom)
+            legacy["subtitle_format_combo"] = "vtt"
+            settings = QSettings(QSettings.IniFormat, QSettings.UserScope, "VideoToolbox", "VideoToolbox")
+            settings.setValue("remember_settings", True)
+            settings.setValue("preferences", json.dumps(legacy, ensure_ascii=False))
+            settings.sync()
+            migrated = create()
+            try:
+                for field, folder in migrated._DEFAULT_OUTPUT_SUBDIRS.items():
+                    expected = legacy_custom if field == "output_path_input" else moved / "output" / folder
+                    require(Path(getattr(migrated, field).text()) == expected,
+                            f"舊版輸出路徑遷移失敗：{field}")
+                require(migrated.subtitle_format_combo.currentData() == "vtt", "遷移後其他設定遺失")
+                migrated._save_preferences()
+                prefs = migrated._read_preferences()
+                require(prefs.get("_output_paths_version") == 2
+                        and prefs["location_input"] == "output/downloads"
+                        and prefs["output_path_input"] == str(legacy_custom),
+                        "遷移後未使用新版輸出設定格式")
+            finally:
+                migrated.close()
+                app.processEvents()
     print("PASS: 主視窗、所有分頁、圖示解碼、時間軸、設定保存與還原")
+    print("PASS: 預設輸出跟隨程式搬移、自訂絕對路徑保留、舊版設定遷移")
 
 
 def media_command(*args, timeout=60):

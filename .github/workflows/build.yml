@@ -298,13 +298,12 @@ jobs:
           retention-days: 14
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
-          name: package-${{ matrix.platform }}
-          path: release/VideoToolbox-*
+          path: release/VideoToolbox-${{ matrix.platform }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}
+          archive: false
           if-no-files-found: error
           retention-days: 14
-          compression-level: 0
 
   release:
     name: Publish GitHub Release
@@ -318,11 +317,12 @@ jobs:
 
     steps:
       - name: Download all platform packages
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
-          pattern: package-*
+          pattern: VideoToolbox-*
           path: release
           merge-multiple: true
+          skip-decompress: true
 
       - name: Verify all packages
         shell: bash

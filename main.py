@@ -2351,7 +2351,61 @@ class MainWindow(QMainWindow):
         "cb_writethumbnail", "cb_avoid_vp09", "cb_retries", "cb_merge_format",
         "subtitle_traditional_check", "subtitle_vad_check",
     )
-    _PREF_PATHS = ("location_input", "output_path_input", "subtitle_output_input", "separation_output_input")
+    # 四個預設路徑都以程式所在位置為基準，與自訂絕對路徑分開保存。
+    _DEFAULT_OUTPUT_SUBDIRS = {
+        "location_input": "downloads",
+        "output_path_input": "clips",
+        "subtitle_output_input": "subtitle",
+        "separation_output_input": "separation",
+    }
+    _PREF_PATHS = tuple(_DEFAULT_OUTPUT_SUBDIRS)
+    _OUTPUT_PATHS_VERSION = 2
+
+    @staticmethod
+    def _output_path_key(path):
+        """只做字串正規化；不要在啟動時存取外接磁碟或網路資料夾。"""
+        return os.path.normcase(os.path.normpath(str(path)))
+
+    def _default_output_path(self, name):
+        return OUTPUT_DIR / self._DEFAULT_OUTPUT_SUBDIRS[name]
+
+    def _relative_default_output_path(self, name):
+        # 使用固定的 POSIX 形式，避免不同平台的分隔符造成設定不相容。
+        return "output/" + self._DEFAULT_OUTPUT_SUBDIRS[name]
+
+    def _legacy_default_output_fields(self, prefs):
+        """舊版未區分預設／自訂；辨識已知的舊專案標準輸出結構。
+
+        同一舊根目錄下多個標準輸出資料夾，或符合既有程式名稱的根目錄，
+        視為舊預設。只出現一個不明根目錄的標準形式，則保留為自訂。
+        此遷移只作用於舊版未標記格式的設定，不會重新判斷新版自訂路徑。
+        """
+        if prefs.get("_output_paths_version") == self._OUTPUT_PATHS_VERSION:
+            return set()
+        recognized_roots = {"剪輯工具箱", "videotoolbox", "cliptoolbox", "clip-toolbox"}
+        groups = {}
+        defaults = set()
+        for name, folder in self._DEFAULT_OUTPUT_SUBDIRS.items():
+            value = prefs.get(name)
+            if not isinstance(value, str) or not value or not Path(value).is_absolute():
+                continue
+            key = self._output_path_key(value)
+            if key == self._output_path_key(self._default_output_path(name)):
+                defaults.add(name)
+                continue
+            # 只接受原本的 output/<對應分頁> 路徑結構，而不是任意相似的名稱。
+            path = Path(os.path.normpath(value))
+            if (os.path.normcase(path.name) != os.path.normcase(folder)
+                    or os.path.normcase(path.parent.name) != os.path.normcase("output")):
+                continue
+            root = path.parent.parent
+            groups.setdefault(self._output_path_key(root), []).append(name)
+            if root.name.casefold() in recognized_roots:
+                defaults.add(name)
+        for fields in groups.values():
+            if len(fields) >= 2:
+                defaults.update(fields)
+        return defaults
 
     def _device_identity(self, widget_name, index=None):
         """不儲存 GPU 選單索引；依實際卡片識別資訊還原。"""
@@ -2443,11 +2497,19 @@ class MainWindow(QMainWindow):
         for name in self._PREF_CHECKS:
             if isinstance(prefs.get(name), bool):
                 getattr(self, name).setChecked(prefs[name])
+        legacy_defaults = self._legacy_default_output_fields(prefs)
         for name in self._PREF_PATHS:
             value = prefs.get(name)
-            if isinstance(value, str) and value and Path(value).is_absolute():
+            default_path = self._default_output_path(name)
+            # 預設是相對於程式位置的固定標記，介面仍顯示完整的實際路徑。
+            # 不接受任意相對路徑，避免把輸出位置錯設為目前工作目錄。
+            if name in legacy_defaults or value == self._relative_default_output_path(name):
+                getattr(self, name).setText(str(default_path))
+            elif isinstance(value, str) and value and Path(value).is_absolute():
                 # 不在開啟程式時嘗試建立使用者先前選擇的外接磁碟資料夾。
                 getattr(self, name).setText(value)
+            else:
+                getattr(self, name).setText(str(default_path))
         self.downloader.download_dir = Path(self.location_input.text())
         self.downloader.output_dir = self.downloader.download_dir
         self.subtitle.output_dir = Path(self.subtitle_output_input.text())
@@ -2509,7 +2571,14 @@ class MainWindow(QMainWindow):
         for name in self._PREF_CHECKS:
             data[name] = getattr(self, name).isChecked()
         for name in self._PREF_PATHS:
-            data[name] = getattr(self, name).text()
+            value = getattr(self, name).text()
+            if (not value or not Path(value).is_absolute()
+                    or self._output_path_key(value) == self._output_path_key(self._default_output_path(name))):
+                data[name] = self._relative_default_output_path(name)
+            else:
+                data[name] = value
+        # 記錄格式版本，之後絕不把使用者保存的自訂絕對路徑猜成舊預設。
+        data["_output_paths_version"] = self._OUTPUT_PATHS_VERSION
         self._settings.setValue("remember_settings", True)
         self._settings.setValue("preferences", json.dumps(data, ensure_ascii=False))
         self._settings.sync()
@@ -2542,6 +2611,7 @@ class MainWindow(QMainWindow):
         self.remember_settings_check.setChecked(remembered)
         memory.addWidget(self.remember_settings_check)
         description = QLabel("記憶各分頁的畫質、設備、編碼器、語言、模型、格式、勾選選項與輸出資料夾。"
+                             "預設輸出位置跟隨程式所在資料夾；自訂位置保留絕對路徑。"
                              "不保存影片網址、來源檔案、剪輯時間軸。")
         description.setStyleSheet("color: #666;")
         description.setWordWrap(True)
