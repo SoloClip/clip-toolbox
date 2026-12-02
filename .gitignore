@@ -29,3 +29,8 @@ Thumbs.db
 
 #程式輸出
 /output/
+
+*.pyc
+build/
+dist/
+*.part
