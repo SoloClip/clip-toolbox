@@ -21,7 +21,12 @@ try {
     New-Item -ItemType Directory -Path $temp | Out-Null
     Invoke-Checked git @('clone','--depth','1','--branch','v1.9.6','https://github.com/ggml-org/whisper.cpp.git',$src)
     $commit = (& git -C $src rev-parse HEAD).Trim()
-    if ($LASTEXITCODE -ne 0 -or $commit -notlike '6680804*') { throw 'Unexpected Whisper source revision.' }
+    # v1.9.6 annotated release tag points to this exact commit, not the version-bump commit.
+    $expectedCommit = '96ec4d9823e9d0211944172da35f9f29134af990'
+    if ($LASTEXITCODE -ne 0 -or $commit -ne $expectedCommit) {
+        throw "Unexpected Whisper source revision: expected $expectedCommit; got $commit"
+    }
+    Write-Host "Verified Whisper.cpp v1.9.6 commit: $commit"
 
     Invoke-Checked cmake @('-S',$src,'-B',$build,'-G','Visual Studio 18 2026','-A','ARM64','-DCMAKE_BUILD_TYPE=Release',
         '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded','-DBUILD_SHARED_LIBS=OFF',
