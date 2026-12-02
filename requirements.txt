@@ -1,5 +1,7 @@
-# GUI 框架
-PyQt5>=5.15.0
+# GUI 框架：Windows ARM64 目前使用社群維護的原生 PyQt5 wheel。
+PyQt5>=5.15.0; sys_platform != "win32" or platform_machine != "ARM64"
+PyQt5-WinARM64==5.15.11.post1; sys_platform == "win32" and platform_machine == "ARM64"
+PyQt5-sip-WinARM64==12.17.0; sys_platform == "win32" and platform_machine == "ARM64"
 
 # 下載與網路
 requests>=2.28.0
@@ -7,18 +9,19 @@ requests>=2.28.0
 # 日誌與配置
 pyyaml>=6.0
 
-# 打包工具（支援 Python 3.14）
+# 打包工具
 pyinstaller>=6.15.0,<7
 
 # 下載影片
 yt-dlp>=2023.11.16
 
-# 簡體中文轉繁體中文（OpenCC）
+# Whisper.cpp 使用獨立執行檔，無須 PyTorch。
+
+# 簡體中文轉繁體中文
 opencc-python-reimplemented>=0.1.7
 
-# 語音與背景音樂分離（Inworld Voice Isolator ONNX，Apache-2.0 權重）
-# Windows x64：DirectML 支援 NVIDIA / AMD / Intel；其他平台此版使用 CPU。
-# 兩種 ONNX Runtime 發行套件不可在相同環境同時安裝。
+# 語音與背景音樂分離：Windows x64 使用 DirectML，其餘使用 CPU。
 numpy>=2.3.4,<3
 onnxruntime-directml==1.24.4; sys_platform == "win32" and platform_machine == "AMD64"
-onnxruntime>=1.24.4,<2; sys_platform != "win32" or platform_machine != "AMD64"
+onnxruntime==1.23.2; sys_platform == "darwin" and platform_machine == "x86_64"
+onnxruntime>=1.24.4,<2; (sys_platform != "win32" or platform_machine != "AMD64") and (sys_platform != "darwin" or platform_machine != "x86_64")

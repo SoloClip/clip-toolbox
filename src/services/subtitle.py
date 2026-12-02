@@ -375,8 +375,10 @@ class SubtitleGenerator:
         if sys.platform == "darwin":
             raise RuntimeError(
                 "macOS 版本缺少預先封裝的 Whisper.cpp 執行檔。"
-                "請重新下載完整的 macOS ARM64 安裝版或免安裝版。"
+                "請重新下載對應 CPU 架構的完整 macOS 免安裝版。"
             )
+        if os.name == "nt" and platform.machine().lower() in ("arm64", "aarch64"):
+            raise RuntimeError("Windows ARM64 目前使用隨程式封裝的 CPU Whisper.cpp；請選 CPU 或重新下載完整的 ARM64 版。")
         # 不將 PATH 裡未確認後端的執行檔當作 GPU build。
         machine = platform.machine().lower()
         if machine not in ("amd64", "x86_64"):

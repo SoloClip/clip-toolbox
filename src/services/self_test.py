@@ -252,12 +252,12 @@ def check_media(module, root, ffmpeg):
 
 
 def check_macos_whisper(module, root, ffmpeg):
-    """在 macOS 打包程式內實測原生 whisper-cli；CI 提供已驗證的測試模型。"""
+    """在 macOS / Windows ARM64 打包程式內實測原生 whisper-cli；CI 提供已驗證的測試模型。"""
     from src.services.subtitle import SubtitleConfig, SubtitleGenerator
 
     bundle = Path(getattr(sys, "_MEIPASS", module.RESOURCE_ROOT))
-    expected = bundle / "bin" / "whisper.cpp" / "cpu" / "whisper-cli"
-    require(expected.is_file() and os.access(expected, os.X_OK), "缺少 macOS 原生 Whisper.cpp")
+    expected = bundle / "bin" / "whisper.cpp" / "cpu" / ("whisper-cli.exe" if os.name == "nt" else "whisper-cli")
+    require(expected.is_file() and os.access(expected, os.X_OK), "缺少 封裝的原生 Whisper.cpp")
     require((expected.parent / "licenses" / "LICENSE-whisper.cpp.txt").is_file(),
             "Whisper.cpp MIT 授權未封裝")
     root.mkdir(parents=True, exist_ok=True)
@@ -270,7 +270,7 @@ def check_macos_whisper(module, root, ffmpeg):
         media_command(expected, "--help")
         fixtures = os.environ.get("VIDEOTOOLBOX_MAC_WHISPER_FIXTURES")
         if not fixtures:
-            print("PASS: macOS 原生 Whisper.cpp 可啟動；未提供模型測試資料，略過語音推論")
+            print("PASS: 封裝的原生 Whisper.cpp 可啟動；未提供模型測試資料，略過語音推論")
             return
         fixtures = Path(fixtures)
         service.model_dir.mkdir(parents=True, exist_ok=True)
@@ -285,13 +285,13 @@ def check_macos_whisper(module, root, ffmpeg):
                                 output_format="all", traditional=False, vendor="cpu", vad=True)
         # 直接走應用程式真實轉錄流程：FFmpeg、模型雜湊、VAD、Whisper、字幕輸出。
         service._run(config, ffmpeg)
-        require(events and events[-1][2] == "完成", f"macOS Whisper 轉錄失敗：{events[-3:]}")
+        require(events and events[-1][2] == "完成", f"原生 Whisper 轉錄失敗：{events[-3:]}")
         srt = service.output_dir / "字幕測試.srt"
         require(srt.is_file() and "-->" in srt.read_text(encoding="utf-8"),
                 "原生 Whisper.cpp 未產生含時間戳的字幕")
         require(all((service.output_dir / f"字幕測試.{ext}").is_file()
                     for ext in ("srt", "vtt", "txt", "tsv", "json")), "Whisper 輸出不完整")
-    print("PASS: macOS 封裝版 Whisper.cpp CPU 真實語音轉錄、VAD 與字幕輸出")
+    print("PASS: 封裝版 Whisper.cpp CPU 真實語音轉錄、VAD 與字幕輸出")
 
 
 def run(module, args):
@@ -323,7 +323,7 @@ def run(module, args):
                     check_subtitles(root / "字幕")
                     check_gui(module, root / "介面", app)
                     check_media(module, root / "媒體", ffmpeg)
-                    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+                    if (sys.platform == "darwin" or (os.name == "nt" and platform.machine().lower() in ("arm64", "aarch64"))) and getattr(sys, "frozen", False):
                         check_macos_whisper(module, root / "Whisper", ffmpeg)
                 print("SELF_TEST_OK")
                 return 0

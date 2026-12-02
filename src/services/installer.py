@@ -26,6 +26,7 @@ class ToolInstaller:
     
     YTDLP_URLS = {
         "Windows": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+        "Windows_arm64": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_arm64.exe",
         "Darwin": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos",
         "Linux": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
     }
@@ -35,8 +36,9 @@ class ToolInstaller:
     # 使用 gyan.dev 提供的發行版下載 (會自動重定向到最新版本)
     FFMPEG_URLS = {
         "Windows": "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+        "Windows_arm64": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-winarm64-gpl-8.1.zip",
         "Darwin_arm64": "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64",
-        "Darwin_x86_64": "https://github.com/jyn514/ffmpeg-static/releases/download/ffmpeg-5.1.2-darwin-x86_64/ffmpeg-5.1.2-darwin-x86_64.zip",
+        "Darwin_x86_64": "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-x64",
         "Linux": "https://johnvansickle.com/ffmpeg/releases/ffmpeg-git-amd64-static.tar.xz",
     }
     
@@ -51,10 +53,13 @@ class ToolInstaller:
         self.ffmpeg_dir = self.bin_dir / "ffmpeg"
         self.system = platform.system()
         
-        # macOS 架構檢查
+        self.ytdlp_key = self.system
+        # macOS / Windows ARM64 架構檢查
         if self.system == "Darwin":
             self.arch = "arm64" if platform.machine() in ["arm64", "arm"] else "x86_64"
             self.ffmpeg_key = f"Darwin_{self.arch}"
+        elif self.system == "Windows" and platform.machine().lower() in ("arm64", "aarch64"):
+            self.ffmpeg_key = self.ytdlp_key = "Windows_arm64"
         else:
             self.ffmpeg_key = self.system
         
@@ -193,7 +198,7 @@ class ToolInstaller:
     
     def download_yt_dlp(self, version: Optional[str] = None) -> bool:
         """從官方固定 Release 安裝或更新；確認 SHA-256 及版本後原子換檔。"""
-        if self.system not in self.YTDLP_URLS:
+        if self.ytdlp_key not in self.YTDLP_URLS:
             self._report(0, "不支援的作業系統")
             return False
 
@@ -202,7 +207,7 @@ class ToolInstaller:
             version = version or self.get_latest_yt_dlp_version()
             if self._version_parts(version) is None:
                 raise RuntimeError("無法取得 yt-dlp 官方穩定版版本")
-            asset = self.YTDLP_URLS[self.system].rsplit("/", 1)[-1]
+            asset = self.YTDLP_URLS[self.ytdlp_key].rsplit("/", 1)[-1]
             base = f"https://github.com/yt-dlp/yt-dlp/releases/download/{version}/"
             self._report(0, f"正在取得 yt-dlp {version} 的官方校驗資料…")
 

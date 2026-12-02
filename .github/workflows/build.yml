@@ -24,7 +24,7 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 65
 
     strategy:
       fail-fast: false
@@ -33,14 +33,27 @@ jobs:
           - os: windows-latest
             platform: Windows-x64
             architecture: x64
+            python: "3.14.3"
+
+          - os: windows-11-vs2026-arm
+            platform: Windows-arm64
+            architecture: arm64
+            python: "3.14.3"
 
           - os: ubuntu-24.04
             platform: Linux-x64
             architecture: x64
+            python: "3.14.3"
 
           - os: macos-15
             platform: macOS-arm64
             architecture: arm64
+            python: "3.14.3"
+
+          - os: macos-15-intel
+            platform: macOS-x64
+            architecture: x64
+            python: "3.13"
 
     steps:
       - name: Checkout source code
@@ -59,8 +72,15 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.14.3'
+          python-version: ${{ matrix.python }}
           architecture: ${{ matrix.architecture }}
+
+      - name: Verify native Python architecture
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.architecture }}
+        run: |
+          python -c 'import os, platform, struct; a=platform.machine().lower(); expected=os.environ["EXPECTED_ARCH"]; print(platform.platform(), a); assert struct.calcsize("P")==8 and a in (("amd64","x86_64") if expected=="x64" else ("arm64","aarch64")), (a,expected)'
 
       - name: Install Linux Qt dependencies
         if: runner.os == 'Linux'
@@ -69,8 +89,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgl1 libegl1 libx11-xcb1 libxcb-xinerama0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-render-util0 ffmpeg
 
-      - name: Ensure FFmpeg is available (Windows)
-        if: runner.os == 'Windows'
+      - name: Ensure FFmpeg is available (Windows x64)
+        if: matrix.platform == 'Windows-x64'
         shell: pwsh
         run: |
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
@@ -87,12 +107,16 @@ jobs:
         run: |
           python --version
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          if [ "$RUNNER_OS" = "Windows" ] && [ "$RUNNER_ARCH" = "ARM64" ]; then
+            python -m pip install --only-binary=:all: -r requirements.txt
+          else
+            python -m pip install -r requirements.txt
+          fi
           python -m pip install 'pyinstaller>=6.15,<7'
           python -m pip check
 
-      - name: Check macOS first-run portable tools
-        if: runner.os == 'macOS'
+      - name: Check macOS and Windows ARM64 first-run portable tools
+        if: runner.os == 'macOS' || matrix.platform == 'Windows-arm64'
         shell: bash
         timeout-minutes: 12
         run: |
@@ -106,12 +130,19 @@ jobs:
           python -m yt_dlp --version
           python ci/check_release.py --source --report test-results/source.log
 
-      - name: Build bundled macOS ARM64 Whisper.cpp
+      - name: Build bundled native macOS Whisper.cpp
         if: runner.os == 'macOS'
         shell: bash
         timeout-minutes: 22
         run: |
           bash ci/build_macos_whisper.sh "$RUNNER_TEMP/videotoolbox-whisper"
+
+      - name: Build bundled Windows ARM64 Whisper.cpp
+        if: matrix.platform == 'Windows-arm64'
+        shell: pwsh
+        timeout-minutes: 25
+        run: |
+          ./ci/build_windows_arm_whisper.ps1 "$env:RUNNER_TEMP/videotoolbox-whisper"
 
       - name: Build portable application
         shell: bash
@@ -122,9 +153,13 @@ jobs:
                  --add-data "assets/tool.ico:assets"
                  --add-data "assets/LICENSE-tabler-icons.txt:assets")
           if [ "$RUNNER_OS" = "Windows" ]; then
-            # Windows 使用 DirectML 發行套件；不額外安裝 CUDA 版或 CPU 版。
-            # ICO 嵌入 EXE，與 PyQt5 視窗使用的 PNG 分開處理。
-            extra+=(--windowed --noupx --copy-metadata onnxruntime-directml --icon "assets/tool.ico")
+            # Windows x64 使用 DirectML；Windows ARM64 使用 CPU 版。
+            extra+=(--windowed --noupx --icon "assets/tool.ico")
+            if [ "$RUNNER_ARCH" = "X64" ]; then
+              extra+=(--copy-metadata onnxruntime-directml)
+            else
+              extra+=(--copy-metadata onnxruntime)
+            fi
           else
             extra+=(--copy-metadata onnxruntime)
           fi
@@ -133,20 +168,47 @@ jobs:
             stage="$RUNNER_TEMP/videotoolbox-whisper"
             extra+=(--add-binary "$stage/whisper-cli:bin/whisper.cpp/cpu"
                     --add-data "$stage/licenses:bin/whisper.cpp/cpu/licenses")
+          elif [ "$RUNNER_OS" = "Windows" ] && [ "$RUNNER_ARCH" = "ARM64" ]; then
+            stage="$(cygpath -m "$RUNNER_TEMP")/videotoolbox-whisper"
+            export MSYS2_ARG_CONV_EXCL="*"
+            extra+=(--add-binary "$stage/whisper-cli.exe:bin/whisper.cpp/cpu"
+                    --add-data "$stage/licenses:bin/whisper.cpp/cpu/licenses")
           fi
           python -m PyInstaller --noconfirm --clean --onedir --contents-directory . --name VideoToolbox "${extra[@]}" main.py
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            test "$(lipo -archs dist/VideoToolbox/VideoToolbox)" = "$(uname -m)"
+          fi
 
-      # Windows x64 App-local CRT：從 runner 的正式 Visual Studio Redist 目錄
-      # 取出最新、同一版本的 x64 CRT DLL，放在主程式旁，無需安裝 vcredist。
+      # Windows x64 / ARM64 App-local CRT：從 runner 的正式 Visual Studio Redist 目錄
+      # 取出最新、同一版本、對應 CPU 架構的 CRT DLL，放在主程式旁，無需安裝 vcredist。
       # 再散布須符合使用中的 Visual Studio 授權；DLL 不提交到原始碼倉庫。
-      - name: Bundle and verify Windows x64 Visual C++ runtime
+      - name: Bundle and verify Windows native Visual C++ runtime
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
-          if ($env:RUNNER_ARCH -ne 'X64') {
-            throw 'This step requires a Windows x64 runner.'
+          if ($env:RUNNER_ARCH -eq 'ARM64') {
+            $crtArch = 'arm64'
+            $component = 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+            $peMachine = 0xAA64
+          } elseif ($env:RUNNER_ARCH -eq 'X64') {
+            $crtArch = 'x64'
+            $component = 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+            $peMachine = 0x8664
+          } else { throw 'Unsupported Windows architecture.' }
+
+          function Assert-PEMachine([string]$Path) {
+            $stream = [IO.File]::OpenRead($Path)
+            try {
+              $reader = [IO.BinaryReader]::new($stream)
+              if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Not PE: $Path" }
+              $stream.Position = 0x3C
+              $stream.Position = $reader.ReadInt32()
+              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne $peMachine) {
+                throw "Wrong native PE architecture: $Path"
+              }
+            } finally { $stream.Dispose() }
           }
 
           $dist = (Resolve-Path 'dist/VideoToolbox').Path
@@ -154,14 +216,16 @@ jobs:
             throw 'VideoToolbox.exe was not built.'
           }
 
+          Assert-PEMachine (Join-Path $dist 'VideoToolbox.exe')
+
           # 不寫死 VS 2022/2026 的安裝路徑。
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
             throw 'vswhere.exe not found on the runner.'
           }
-          $vsPaths = @(& $vswhere -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          $vsPaths = @(& $vswhere -products '*' -requires $component -property installationPath)
           if ($LASTEXITCODE -ne 0 -or $vsPaths.Count -eq 0) {
-            throw 'No Visual Studio installation with x64 C++ tools was found.'
+            throw 'No Visual Studio installation with required native C++ tools was found.'
           }
 
           # 搜尋所有符合條件的正式 Redist 版本目錄，依數值版本排序。
@@ -176,11 +240,11 @@ jobs:
                 if (-not [version]::TryParse($versionDir.Name, [ref]$version)) {
                   continue
                 }
-                $x64 = Join-Path $versionDir.FullName 'x64'
-                if (-not (Test-Path -LiteralPath $x64 -PathType Container)) {
+                $native = Join-Path $versionDir.FullName $crtArch
+                if (-not (Test-Path -LiteralPath $native -PathType Container)) {
                   continue
                 }
-                foreach ($crt in (Get-ChildItem -LiteralPath $x64 -Directory -Filter 'Microsoft.VC*.CRT')) {
+                foreach ($crt in (Get-ChildItem -LiteralPath $native -Directory -Filter 'Microsoft.VC*.CRT')) {
                   [pscustomobject]@{
                     Version = $version
                     Directory = $crt.FullName
@@ -191,7 +255,7 @@ jobs:
           )
           $selected = $candidates | Sort-Object -Property Version -Descending | Select-Object -First 1
           if (-not $selected) {
-            throw 'Official Visual Studio x64 CRT redistributable directory not found.'
+            throw 'Official Visual Studio native CRT redistributable directory not found.'
           }
 
           $crtDir = $selected.Directory
@@ -202,7 +266,7 @@ jobs:
           $required = @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
           foreach ($name in $required) {
             if (-not (Test-Path -LiteralPath (Join-Path $crtDir $name) -PathType Leaf)) {
-              throw "Missing required x64 CRT DLL: $name"
+              throw "Missing required native CRT DLL: $name"
             }
           }
 
@@ -213,6 +277,7 @@ jobs:
           foreach ($dll in $dlls) {
             # 在 PyInstaller 建置完成後複製，讓執行檔旁的 CRT 維持同一版本。
             # 使用原始檔案，不重新壓縮或修改 DLL。
+            Assert-PEMachine $dll.FullName
             $target = Join-Path $dist $dll.Name
             Copy-Item -LiteralPath $dll.FullName -Destination $target -Force
             if ((Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash) {
@@ -223,16 +288,18 @@ jobs:
 
           # 確認 DirectML 與 ONNX Runtime 原生擴充已被收集進封裝。
           $capi = Join-Path $dist 'onnxruntime\capi'
-          if (-not (Test-Path -LiteralPath (Join-Path $capi 'DirectML.dll') -PathType Leaf)) {
+          if ($crtArch -eq 'x64' -and -not (Test-Path -LiteralPath (Join-Path $capi 'DirectML.dll') -PathType Leaf)) {
             throw 'DirectML.dll is missing from the portable package.'
           }
-          if (-not (Get-ChildItem -LiteralPath $capi -Filter 'onnxruntime_pybind11_state*.pyd' -File)) {
+          $ortExtensions = @(Get-ChildItem -LiteralPath $capi -Filter 'onnxruntime_pybind11_state*.pyd' -File)
+          if ($ortExtensions.Count -eq 0) {
             throw 'ONNX Runtime native Python extension is missing from the portable package.'
           }
+          foreach ($extension in $ortExtensions) { Assert-PEMachine $extension.FullName }
 
           # 保留 Microsoft Runtime 的來源及授權指引；不宣稱為開源程式碼。
           @(
-            'Microsoft Visual C++ Runtime (x64)'
+            "Microsoft Visual C++ Runtime ($crtArch)"
             "Redist version: $($selected.Version)"
             'Copyright Microsoft Corporation. All rights reserved.'
             'Distributed unmodified, subject to the applicable Microsoft Visual Studio Software License Terms.'
@@ -280,11 +347,14 @@ jobs:
           else
             archive="release/VideoToolbox-${{ matrix.platform }}.tar.gz"
           fi
-          if [ "$RUNNER_OS" = "macOS" ]; then
+          if [ "$RUNNER_OS" = "macOS" ] || { [ "$RUNNER_OS" = "Windows" ] && [ "$RUNNER_ARCH" = "ARM64" ]; }; then
             export VIDEOTOOLBOX_MAC_WHISPER_FIXTURES="$RUNNER_TEMP/videotoolbox-whisper/fixtures"
-            test -s "$VIDEOTOOLBOX_MAC_WHISPER_FIXTURES/ggml-tiny.bin"
-            test -s "$VIDEOTOOLBOX_MAC_WHISPER_FIXTURES/ggml-silero-v5.1.2.bin"
-            test -s "$VIDEOTOOLBOX_MAC_WHISPER_FIXTURES/audio.wav"
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              export VIDEOTOOLBOX_MAC_WHISPER_FIXTURES="$(cygpath -u "$RUNNER_TEMP")/videotoolbox-whisper/fixtures"
+              # Native Python uses a Windows path for the fixture folder.
+              export VIDEOTOOLBOX_MAC_WHISPER_FIXTURES="$(cygpath -w "$VIDEOTOOLBOX_MAC_WHISPER_FIXTURES")"
+            fi
+            python -c 'import os; from pathlib import Path; p=Path(os.environ["VIDEOTOOLBOX_MAC_WHISPER_FIXTURES"]); assert all((p/n).is_file() and (p/n).stat().st_size for n in ("ggml-tiny.bin","ggml-silero-v5.1.2.bin","audio.wav"))'
           fi
           python ci/check_release.py --archive "$archive" --report test-results/packaged.log
 
@@ -330,6 +400,8 @@ jobs:
           test -f release/VideoToolbox-Windows-x64.zip
           test -f release/VideoToolbox-Linux-x64.tar.gz
           test -f release/VideoToolbox-macOS-arm64.tar.gz
+          test -f release/VideoToolbox-macOS-x64.tar.gz
+          test -f release/VideoToolbox-Windows-arm64.zip
 
       - name: Create release and upload assets
         shell: bash

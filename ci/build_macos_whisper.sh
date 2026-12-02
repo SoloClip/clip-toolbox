@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# 在發行者 macOS arm64 runner 建置，不要求終端使用者安裝編譯器。
+# 在發行者 macOS 原生 runner 建置，不要求終端使用者安裝編譯器。
 set -euo pipefail
-[[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
+[[ "$(uname -s)" == Darwin ]]
+arch="$(uname -m)"
+[[ "$arch" == arm64 || "$arch" == x86_64 ]]
 stage="$1"
 mkdir -p "$stage"
 stage="$(cd "$stage" && pwd)"
@@ -18,7 +20,7 @@ commit="$(git -C "$src" rev-parse HEAD)"
 # 不使用 runner 專屬 CPU 指令、Homebrew libomp 或 GPU/Metal/CoreML。
 cmake -S "$src" -B "$temp/build" \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_ARCHITECTURES="$arch" \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
   -DBUILD_SHARED_LIBS=OFF \
   -DGGML_BACKEND_DL=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
@@ -28,8 +30,8 @@ cmake -S "$src" -B "$temp/build" \
 cmake --build "$temp/build" --config Release --target whisper-cli --parallel 3
 install -m 755 "$temp/build/bin/whisper-cli" "$stage/whisper-cli"
 
-# Apple Silicon executable 與動態依賴檢查；不能依賴 Homebrew 或 build 路徑。
-[[ "$(lipo -archs "$stage/whisper-cli")" == arm64 ]]
+# 原生 executable 與動態依賴檢查；不能依賴 Homebrew 或 build 路徑。
+[[ "$(lipo -archs "$stage/whisper-cli")" == "$arch" ]]
 otool -L "$stage/whisper-cli" | tee "$stage/linked-libraries.txt"
 if otool -L "$stage/whisper-cli" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)'; then
   echo 'Unexpected non-system dylib dependency' >&2
@@ -50,7 +52,7 @@ fi
 if [[ -d "$src/licenses" ]]; then
   cp -R "$src/licenses" "$stage/licenses/upstream"
 fi
-printf 'whisper.cpp v1.8.4\nSource: https://github.com/ggml-org/whisper.cpp\nCommit: %s\nmacOS ARM64 CPU build (MIT)\n' "$commit" > "$stage/licenses/BUILD-NOTICE.txt"
+printf 'whisper.cpp v1.8.4\nSource: https://github.com/ggml-org/whisper.cpp\nCommit: %s\nmacOS %s CPU build (MIT)\n' "$commit" "$arch" > "$stage/licenses/BUILD-NOTICE.txt"
 
 # 只供 CI 驗收，模型與示例音訊不隨 Release 打包。
 mkdir -p "$stage/fixtures"

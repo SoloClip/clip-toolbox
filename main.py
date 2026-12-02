@@ -1866,9 +1866,10 @@ class MainWindow(QMainWindow):
         # 字幕設備以 Vulkan 實際看到的 GPU 名稱為準，避免 AMD 內顯等
         # Windows 裝置名稱與 Vulkan 驅動名稱不同而無法正確對應。
         # 若 Vulkan 無法載入，仍可顯示作業系統的設備並於啟動時提示。
-        subtitle_processors = self.processors
+        windows_arm = os.name == "nt" and platform.machine().lower() in ("arm64", "aarch64")
+        subtitle_processors = [p for p in self.processors if p[0] == "cpu"] if windows_arm else self.processors
         vk_vendor_by_name = {}
-        if os.name == "nt" or sys.platform.startswith("linux"):
+        if not windows_arm and (os.name == "nt" or sys.platform.startswith("linux")):
             try:
                 vk_devices = list_vulkan_devices()
                 if vk_devices:
@@ -1915,8 +1916,8 @@ class MainWindow(QMainWindow):
         self.subtitle_vad_check.setToolTip("可能略過極輕微或很短的語音；若漏字可取消勾選重試。")
         layout.addWidget(self.subtitle_vad_check)
         note = QLabel(
-            "macOS ARM64 使用隨程式內附的 Whisper.cpp（CPU）；首次輸出只需下載模型。"
-            if sys.platform == "darwin" else
+            "macOS / Windows ARM64 使用隨程式內附的 Whisper.cpp（CPU）；首次輸出只需下載模型。"
+            if sys.platform == "darwin" or windows_arm else
             "依選擇的設備執行，不支援時請手動更換設備。"
             "首次輸出會下載 Lemonade SDK 的 Whisper.cpp 執行檔及模型。"
         )
@@ -2136,7 +2137,7 @@ class MainWindow(QMainWindow):
         # DirectML 的設備索引來自 DXGI，而不是其他分頁的 Vulkan / CUDA 順序。
         adapter_error = ""
         try:
-            adapters = list_directml_adapters()
+            adapters = [] if (os.name == "nt" and platform.machine().lower() in ("arm64", "aarch64")) else list_directml_adapters()
         except (OSError, RuntimeError) as exc:
             adapters, adapter_error = [], str(exc)
         device_options = [(f"GPU{a.index}: {a.name} [DirectML]", a) for a in adapters]
@@ -2174,6 +2175,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(note)
         if not adapters:
             reason = (f"DirectML 顯卡偵測失敗：{adapter_error}" if adapter_error else
+                      "Windows ARM64 語音分離目前僅支援 CPU。" if os.name == "nt" and platform.machine().lower() in ("arm64", "aarch64") else
                       "未偵測到可列舉的 DirectML GPU。" if os.name == "nt" else
                       "目前 Linux / macOS 版本使用 CPU；DirectML GPU 加速限 Windows。")
             info = QLabel(reason)
