@@ -3,6 +3,63 @@ import os
 import sys
 
 
+def configure_platform_plugins():
+    """Use the private directory populated explicitly by the ARM64 build."""
+    if not getattr(sys, "frozen", False):
+        return None
+    from pathlib import Path
+
+    folder = Path(sys._MEIPASS).resolve() / "qt-plugins" / "platforms"
+    for name in ("qwindows.dll", "qoffscreen.dll"):
+        if not (folder / name).is_file():
+            raise RuntimeError(f"Missing bundled Qt platform plugin: {folder / name}")
+    # This path is specific to QPA, leaving PyInstaller's other plugin paths
+    # (image formats, styles, etc.) intact.
+    os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(folder)
+    return folder
+
+
+def register_platform_plugins(folder):
+    # Also pass the Unicode path to Qt directly, independently of the native
+    # environment encoding (the release test uses a Chinese extraction path).
+    from PyQt5.QtCore import QCoreApplication
+
+    os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(folder)
+    QCoreApplication.addLibraryPath(str(folder.parent))
+
+
+def check_qt_plugins(folder, log):
+    """Detect DLL load failures before QApplication can open a modal error."""
+    from PyQt5.QtCore import QLibraryInfo, QPluginLoader, qInstallMessageHandler
+
+    def qt_message(kind, context, message):
+        print(f"Qt [{kind}] {message}", file=log, flush=True)
+        # Qt 5 may display a native message box before its fatal error when QPA
+        # cannot initialize. In CI, fail instead of waiting for someone to click.
+        # The test explicitly requests exactly one backend (offscreen).
+        if ("Could not load the Qt platform plugin \"offscreen\"" in message
+                or "Could not find the Qt platform plugin \"offscreen\"" in message):
+            print("FAIL: Qt offscreen platform initialization", file=log, flush=True)
+            os._exit(1)
+
+    qInstallMessageHandler(qt_message)
+    print(f"Qt plugin path: {folder}; QLibraryInfo: "
+          f"{QLibraryInfo.location(QLibraryInfo.PluginsPath)}", file=log, flush=True)
+    loaders = []
+    for name, key in (("qwindows.dll", "windows"), ("qoffscreen.dll", "offscreen")):
+        path = folder / name
+        loader = QPluginLoader(str(path))
+        if not loader.load():
+            raise RuntimeError(f"Qt cannot load {path}: {loader.errorString()}")
+        keys = loader.metaData().get("MetaData", {}).get("Keys", [])
+        if key not in keys:
+            raise RuntimeError(f"Wrong Qt platform plugin metadata: {path}: {keys}")
+        print(f"PASS: Qt platform DLL loaded: {path} ({key})", file=log, flush=True)
+        loaders.append(loader)
+    # Keep both loader objects and callback alive until the self-test finishes.
+    return loaders, qt_message
+
+
 def launch():
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
         import faulthandler
@@ -22,10 +79,25 @@ def launch():
                 faulthandler.enable(file=log)
                 faulthandler.dump_traceback_later(120, repeat=True, file=log)
                 try:
-                    print("START: frozen application entry; importing main", flush=True)
+                    print("START: frozen application entry", flush=True)
+                    folder = configure_platform_plugins()
+                    if folder is not None:
+                        os.environ["QT_DEBUG_PLUGINS"] = "1"
+                        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+                    print("START: importing main", flush=True)
                     import main
-                    print("PASS: main imported; entering self-test", flush=True)
-                    main.main()
+                    print("PASS: main imported", flush=True)
+                    if folder is not None:
+                        from PyQt5.QtCore import qInstallMessageHandler
+                        try:
+                            register_platform_plugins(folder)
+                            qt_loaders, qt_handler = check_qt_plugins(folder, log)
+                            print("START: entering self-test", flush=True)
+                            main.main()
+                        finally:
+                            qInstallMessageHandler(None)
+                    else:
+                        main.main()
                 except SystemExit:
                     raise
                 except BaseException:
@@ -43,7 +115,10 @@ def launch():
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
     if sys.stdin is None:
         sys.stdin = open(os.devnull, "r", encoding="utf-8")
+    folder = configure_platform_plugins()
     import main
+    if folder is not None:
+        register_platform_plugins(folder)
     main.main()
     return 0
 

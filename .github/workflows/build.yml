@@ -180,6 +180,11 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ] && [ "$RUNNER_ARCH" = "ARM64" ]; then
             # --windowed 的 stdout/stderr 預設為 None；在原生擴充匯入前建立診斷日誌。
             entry=launcher.py
+            # PyQt5-WinARM64 的 distribution 名稱與官方 PyQt5 不同。
+            # 明確收集 wheel 的原生平台插件，避免自動 hook 選錯 Qt / Qt5 目錄。
+            qt_platforms="$(python ci/check_qt_arm64.py --source-dir)"
+            extra+=(--add-binary "$qt_platforms/qwindows.dll:qt-plugins/platforms"
+                    --add-binary "$qt_platforms/qoffscreen.dll:qt-plugins/platforms")
           fi
           python -m PyInstaller --noconfirm --clean --onedir --contents-directory . --name VideoToolbox "${extra[@]}" "$entry"
           if [ "$RUNNER_OS" = "macOS" ]; then
@@ -327,6 +332,12 @@ jobs:
             'https://visualstudio.microsoft.com/license-terms/'
             'This app-local runtime must be updated by the application distributor.'
           ) | Set-Content -LiteralPath (Join-Path $dist 'VISUAL_CPP_RUNTIME_NOTICE.txt') -Encoding utf8
+
+      - name: Verify bundled Windows ARM64 Qt platform plugins
+        if: matrix.platform == 'Windows-arm64'
+        shell: bash
+        run: |
+          python ci/check_qt_arm64.py --package dist/VideoToolbox
 
       - name: Prepare package directory
         shell: bash
