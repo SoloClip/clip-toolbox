@@ -48,7 +48,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libegl1 libx11-xcb1 libxcb-xinerama0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0
+          sudo apt-get install -y libgl1 libegl1 libx11-xcb1 libxcb-xinerama0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-render-util0
 
       - name: Install Python dependencies
         shell: bash
@@ -66,16 +66,127 @@ jobs:
         timeout-minutes: 5
         run: |
           python -m compileall -q main.py src
+          # 明確驗證 NumPy / ONNX Runtime 可匯入，避免 main.py 的選用依賴錯誤被略過。
+          # 不啟動 GUI、不下載模型，也不要求 CI 主機具備實體 GPU。
+          python -c "import sys, numpy, onnxruntime as ort; p = ort.get_available_providers(); print('NumPy:', numpy.__version__); print('ONNX Runtime:', ort.__version__, p); assert 'CPUExecutionProvider' in p; assert sys.platform != 'win32' or 'DmlExecutionProvider' in p, 'Windows x64 requires ONNX Runtime DirectML'"
           python -c "import main; print('Application imports successfully')"
 
       - name: Build portable application
         shell: bash
         run: |
-          extra=()
+          extra=(--collect-all onnxruntime --copy-metadata numpy)
           if [ "$RUNNER_OS" = "Windows" ]; then
-            extra+=(--windowed)
+            # Windows 使用 DirectML 發行套件；不額外安裝 CUDA 版或 CPU 版。
+            extra+=(--windowed --noupx --copy-metadata onnxruntime-directml)
+          else
+            extra+=(--copy-metadata onnxruntime)
           fi
           python -m PyInstaller --noconfirm --clean --onedir --contents-directory . --name VideoToolbox "${extra[@]}" main.py
+
+      # Windows x64 App-local CRT：從 runner 的正式 Visual Studio Redist 目錄
+      # 取出最新、同一版本的 x64 CRT DLL，放在主程式旁，無需安裝 vcredist。
+      # 再散布須符合使用中的 Visual Studio 授權；DLL 不提交到原始碼倉庫。
+      - name: Bundle and verify Windows x64 Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:RUNNER_ARCH -ne 'X64') {
+            throw 'This step requires a Windows x64 runner.'
+          }
+
+          $dist = (Resolve-Path 'dist/VideoToolbox').Path
+          if (-not (Test-Path -LiteralPath (Join-Path $dist 'VideoToolbox.exe') -PathType Leaf)) {
+            throw 'VideoToolbox.exe was not built.'
+          }
+
+          # 不寫死 VS 2022/2026 的安裝路徑。
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+            throw 'vswhere.exe not found on the runner.'
+          }
+          $vsPaths = @(& $vswhere -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $vsPaths.Count -eq 0) {
+            throw 'No Visual Studio installation with x64 C++ tools was found.'
+          }
+
+          # 搜尋所有符合條件的正式 Redist 版本目錄，依數值版本排序。
+          $candidates = @(
+            foreach ($vs in $vsPaths) {
+              $redist = Join-Path $vs 'VC\Redist\MSVC'
+              if (-not (Test-Path -LiteralPath $redist -PathType Container)) {
+                continue
+              }
+              foreach ($versionDir in (Get-ChildItem -LiteralPath $redist -Directory)) {
+                $version = $null
+                if (-not [version]::TryParse($versionDir.Name, [ref]$version)) {
+                  continue
+                }
+                $x64 = Join-Path $versionDir.FullName 'x64'
+                if (-not (Test-Path -LiteralPath $x64 -PathType Container)) {
+                  continue
+                }
+                foreach ($crt in (Get-ChildItem -LiteralPath $x64 -Directory -Filter 'Microsoft.VC*.CRT')) {
+                  [pscustomobject]@{
+                    Version = $version
+                    Directory = $crt.FullName
+                  }
+                }
+              }
+            }
+          )
+          $selected = $candidates | Sort-Object -Property Version -Descending | Select-Object -First 1
+          if (-not $selected) {
+            throw 'Official Visual Studio x64 CRT redistributable directory not found.'
+          }
+
+          $crtDir = $selected.Directory
+          Write-Host "Selected CRT version: $($selected.Version)"
+          Write-Host "Source: $crtDir"
+
+          # 確保基本 CRT 檔案存在；複製該正式 CRT 目錄內的完整 DLL 集合。
+          $required = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+          foreach ($name in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $crtDir $name) -PathType Leaf)) {
+              throw "Missing required x64 CRT DLL: $name"
+            }
+          }
+
+          $dlls = @(Get-ChildItem -LiteralPath $crtDir -Filter '*.dll' -File)
+          if ($dlls.Count -eq 0) {
+            throw 'No CRT DLLs found.'
+          }
+          foreach ($dll in $dlls) {
+            # 在 PyInstaller 建置完成後複製，讓執行檔旁的 CRT 維持同一版本。
+            # 使用原始檔案，不重新壓縮或修改 DLL。
+            $target = Join-Path $dist $dll.Name
+            Copy-Item -LiteralPath $dll.FullName -Destination $target -Force
+            if ((Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash) {
+              throw "CRT copy verification failed: $($dll.Name)"
+            }
+            Write-Host "Bundled: $($dll.Name) ($($dll.VersionInfo.FileVersion))"
+          }
+
+          # 確認 DirectML 與 ONNX Runtime 原生擴充已被收集進封裝。
+          $capi = Join-Path $dist 'onnxruntime\capi'
+          if (-not (Test-Path -LiteralPath (Join-Path $capi 'DirectML.dll') -PathType Leaf)) {
+            throw 'DirectML.dll is missing from the portable package.'
+          }
+          if (-not (Get-ChildItem -LiteralPath $capi -Filter 'onnxruntime_pybind11_state*.pyd' -File)) {
+            throw 'ONNX Runtime native Python extension is missing from the portable package.'
+          }
+
+          # 保留 Microsoft Runtime 的來源及授權指引；不宣稱為開源程式碼。
+          @(
+            'Microsoft Visual C++ Runtime (x64)'
+            "Redist version: $($selected.Version)"
+            'Copyright Microsoft Corporation. All rights reserved.'
+            'Distributed unmodified, subject to the applicable Microsoft Visual Studio Software License Terms.'
+            'https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files'
+            'https://visualstudio.microsoft.com/license-terms/'
+            'This app-local runtime must be updated by the application distributor.'
+          ) | Set-Content -LiteralPath (Join-Path $dist 'VISUAL_CPP_RUNTIME_NOTICE.txt') -Encoding utf8
 
       - name: Prepare package directory
         shell: bash
@@ -89,7 +200,7 @@ jobs:
             test -x dist/VideoToolbox/VideoToolbox
           fi
 
-          for entry in LICENSE LICENSE.txt LICENSE.md COPYING COPYING.txt THIRD_PARTY_LICENSES THIRD_PARTY_LICENSES.txt THIRD_PARTY_LICENSES.md; do
+          for entry in LICENSE LICENSE.txt LICENSE.md COPYING COPYING.txt THIRD_PARTY_LICENSES THIRD_PARTY_LICENSES.txt THIRD_PARTY_LICENSES.md THIRD_PARTY_AUDIO_SEPARATION.md; do
             if [ -e "$entry" ]; then
               cp -R "$entry" dist/VideoToolbox/
             fi

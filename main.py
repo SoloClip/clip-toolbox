@@ -7,6 +7,48 @@ Video Downloader & Editor
 
 import sys
 import os
+
+
+# Windows：在 Qt 或其他原生 Python 擴充載入前，優先初始化 ONNX Runtime。
+# 原始碼模式使用已安裝的系統 CRT；免安裝版使用 PyInstaller 隨附的 CRT。
+# 保留 DLL 物件直到程式結束，避免重新找尋到其他版本的同名 DLL。
+_ort_crt_handles = []
+_ort_preload_error = None
+_ort_preloaded = None
+
+if sys.platform == "win32":
+    import ctypes
+
+    _ort_frozen = getattr(sys, "frozen", False)
+    if _ort_frozen:
+        _ort_crt_dir = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+    else:
+        _system_root = os.environ.get("SystemRoot")
+        _ort_crt_dir = os.path.join(_system_root, "System32") if _system_root else None
+
+    # 不從 PATH 或目前工作目錄猜測 DLL；也不讓免安裝版強制使用系統舊 DLL。
+    _ort_crt_names = ("msvcp140.dll", "msvcp140_1.dll")
+    if _ort_crt_dir:
+        _ort_crt_paths = [os.path.join(_ort_crt_dir, name) for name in _ort_crt_names]
+        if all(os.path.isfile(path) for path in _ort_crt_paths):
+            try:
+                for _ort_crt_path in _ort_crt_paths:
+                    _ort_crt_handles.append(ctypes.WinDLL(_ort_crt_path))
+            except OSError as exc:
+                if not _ort_frozen and sys.stderr is not None:
+                    print(f"[ONNX Runtime] CRT 預載入警告：{exc}", file=sys.stderr)
+
+    try:
+        import onnxruntime as _ort_preloaded
+    except Exception as exc:
+        # 語音分離是選用功能，依賴無法初始化時仍保留下載、剪輯與字幕功能。
+        _ort_preload_error = f"{type(exc).__name__}: {exc}"
+        if not _ort_frozen and sys.stderr is not None:
+            print(f"[ONNX Runtime] 啟動預載入失敗：{_ort_preload_error}", file=sys.stderr)
+    else:
+        if not _ort_frozen and sys.stdout is not None:
+            print(f"[ONNX Runtime] 啟動預載入成功：{getattr(_ort_preloaded, '__version__', '未知版本')}")
+
 import re
 import platform
 import subprocess
@@ -32,7 +74,8 @@ if not getattr(sys, "frozen", False):
         os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(qt_plugin_path)
 
 # 設定應用程式根目錄
-APP_ROOT = Path(__file__).parent.resolve()
+# 打包後以執行檔所在位置為持久的工具及輸出根目錄，而非 _MEIPASS 暫存目錄。
+APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).parent.resolve()
 BIN_DIR = APP_ROOT / "bin"
 OUTPUT_DIR = APP_ROOT / "output"
 
@@ -46,7 +89,10 @@ from PyQt5.QtWidgets import (
     QSizePolicy, QScrollArea,
     QSlider, QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QSize, QTimer, QRectF, QLineF
+from PyQt5.QtCore import (
+    Qt, QThread, pyqtSignal, pyqtSlot, QSize, QTimer, QRectF, QLineF,
+    QSettings, PYQT_VERSION_STR, qVersion,
+)
 from PyQt5.QtGui import QIcon, QPixmap, QImage, QPainter, QColor, QPen
 
 from src.services.installer import ToolInstaller
@@ -59,7 +105,9 @@ from src.services.separator import (
     AudioSeparator, SeparationConfig, list_directml_adapters,
     MODEL_NAME as SEPARATION_MODEL_NAME, FORMAT_OPTIONS as SEPARATION_FORMAT_OPTIONS,
     WINDOW_OPTIONS as SEPARATION_WINDOW_OPTIONS,
+    _MODEL_REVISION as SEPARATION_MODEL_REVISION,
 )
+from src.services.settings import VersionPaths, collect_component_versions
 
 
 # 下拉選單樣式：選項反白改成「淺藍底 + 深色字」，不會再出現白字看不到的問題
@@ -526,6 +574,7 @@ class MainWindow(QMainWindow):
     clip_progress_signal = pyqtSignal(float, str, str)
     subtitle_progress_signal = pyqtSignal(float, str, str)
     separation_progress_signal = pyqtSignal(float, str, str)
+    settings_versions_signal = pyqtSignal(object)
     media_ready_signal = pyqtSignal(object)
     thumbnail_ready_signal = pyqtSignal(object)
 
@@ -599,8 +648,19 @@ class MainWindow(QMainWindow):
         self.media_ready_signal.connect(self._on_video_duration_ready, Qt.QueuedConnection)
         self.thumbnail_ready_signal.connect(self._on_thumbnail_ready, Qt.QueuedConnection)
 
+        # 跨平台使用者設定檔；即使由 PyInstaller 打包也可在重新開啟後還原。
+        self._settings = QSettings(QSettings.IniFormat, QSettings.UserScope, "VideoToolbox", "VideoToolbox")
+        self._saved_preferences = {}
+        self._settings_timer = QTimer(self)
+        self._settings_timer.setSingleShot(True)
+        self._settings_timer.setInterval(180)
+        self._settings_timer.timeout.connect(self._save_preferences)
+        self._version_query_running = False
+        self.settings_versions_signal.connect(self._on_component_versions, Qt.QueuedConnection)
+
         # 建立 UI
         self.setup_ui()
+        self._initialize_preferences()
         
         # 初始化工具
         self.initialize_tools()
@@ -706,9 +766,11 @@ class MainWindow(QMainWindow):
         tab_widget.addTab(self.create_edit_tab(), "✂️ 剪輯影片")
         tab_widget.addTab(self.create_subtitle_tab(), "📝 字幕轉錄")
         tab_widget.addTab(self.create_separation_tab(), "🎵 語音分離")
-        tab_widget.addTab(self.create_settings_tab(), "⚙️ 設定")
+        self.settings_tab_widget = self.create_settings_tab()
+        tab_widget.addTab(self.settings_tab_widget, "⚙️ 設定")
         
         self.setCentralWidget(tab_widget)
+        tab_widget.currentChanged.connect(self._on_tab_changed)
     
     def refresh_home_status(self):
         """刷新首頁工具狀態顯示"""
@@ -1203,10 +1265,11 @@ class MainWindow(QMainWindow):
     
     def browse_output_folder(self):
         """瀏覽輸出資料夾"""
+        current = Path(self.output_path_input.text())
         directory = QFileDialog.getExistingDirectory(
             self,
             "選擇輸出資料夾",
-            str(OUTPUT_DIR / "clips")
+            str(current if current.is_dir() else OUTPUT_DIR / "clips")
         )
         if directory:
             self.output_path_input.setText(directory)
@@ -1239,15 +1302,17 @@ class MainWindow(QMainWindow):
             self.editor.add_downloaded_video(video_path)
     
     def open_output_folder(self):
-        """開啟輸出資料夾"""
-        output_dir = str(OUTPUT_DIR / "clips")
-        if platform.system() == "Windows":
-            os.startfile(output_dir)
-        elif platform.system() == "Darwin":
-            subprocess.run(["open", output_dir])
-        else:
-            subprocess.run(["xdg-open", output_dir])
-    
+        """開啟目前設定的剪輯輸出資料夾。"""
+        try:
+            folder = Path(self.output_path_input.text())
+            folder.mkdir(parents=True, exist_ok=True)
+            if platform.system() == "Windows":
+                os.startfile(str(folder))
+            else:
+                subprocess.Popen(["open" if platform.system() == "Darwin" else "xdg-open", str(folder)])
+        except Exception as exc:
+            QMessageBox.warning(self, "無法開啟資料夾", str(exc))
+
     def start_clip(self):
         """開始剪輯"""
         # 取得來源檔案
@@ -1812,6 +1877,9 @@ class MainWindow(QMainWindow):
         if not source or not Path(source).is_file():
             QMessageBox.warning(self, "來源檔案", "請選擇有效的影片或音訊檔案。")
             return
+        if self.subtitle_device_combo.currentIndex() < 0:
+            QMessageBox.warning(self, "未選擇處理設備", "請重新選擇 GPU 或 CPU。")
+            return
         vendor, gpu_name, uuid, ambiguous = self.subtitle_device_combo.currentData()
         config = SubtitleConfig(
             source=source,
@@ -2050,6 +2118,9 @@ class MainWindow(QMainWindow):
         if not source or not Path(source).is_file():
             QMessageBox.warning(self, "來源檔案", "請選擇有效的影片或音訊檔案。")
             return
+        if self.separation_device_combo.currentIndex() < 0:
+            QMessageBox.warning(self, "未選擇處理設備", "請重新選擇 GPU 或 CPU。")
+            return
         config = SeparationConfig(
             source=source,
             output_format=self.separation_format_combo.currentData(),
@@ -2100,16 +2171,318 @@ class MainWindow(QMainWindow):
                     self.stop_separation()
                     self.separation_status_label.setText("正在停止語音分離，完成後將關閉視窗...")
             return
+        self._save_preferences()
         super().closeEvent(event)
 
+    # 記憶的是使用者選項，不是影片網址、來源檔案或某段影片的時間軸。
+    _PREF_COMBOS = (
+        "quality_combo", "encoder_combo",
+        "subtitle_language_combo", "subtitle_format_combo", "subtitle_model_combo",
+        "separation_format_combo", "separation_window_combo",
+    )
+    _PREF_DEVICES = (
+        ("device_combo", "剪輯"),
+        ("subtitle_device_combo", "字幕"),
+        ("separation_device_combo", "語音分離"),
+    )
+    _PREF_CHECKS = (
+        "cb_writethumbnail", "cb_avoid_vp09", "cb_retries", "cb_merge_format",
+        "subtitle_traditional_check", "subtitle_vad_check",
+    )
+    _PREF_PATHS = ("location_input", "output_path_input", "subtitle_output_input", "separation_output_input")
+
+    def _device_identity(self, widget_name, index=None):
+        """不儲存 GPU 選單索引；依實際卡片識別資訊還原。"""
+        combo = getattr(self, widget_name)
+        index = combo.currentIndex() if index is None else index
+        if index < 0:
+            return None
+        data = combo.itemData(index)
+        if widget_name == "device_combo":
+            if data == "cpu":
+                return {"kind": "cpu"}
+            if data not in ("discrete_gpu", "integrated_gpu"):
+                return None
+            return {
+                "kind": "gpu",
+                "name": re.sub(r"^GPU\d+:\s*", "", combo.itemText(index)).strip(),
+                "uuid": str(combo.itemData(index, Qt.UserRole + 1) or ""),
+            }
+        if widget_name == "subtitle_device_combo":
+            if not isinstance(data, (tuple, list)) or len(data) != 4:
+                return None
+            vendor, name, gpu_uuid, ambiguous = data
+            if vendor == "cpu":
+                return {"kind": "cpu"}
+            return {"kind": "gpu", "name": name, "vendor": vendor,
+                    "uuid": str(gpu_uuid or ""), "ambiguous": bool(ambiguous)}
+        if data is None:  # 語音分離的 CPU 選項，其 UserRole 本來就是 None。
+            return {"kind": "cpu"}
+        return {"kind": "gpu", "name": data.name, "vendor": data.vendor_id, "luid": data.luid}
+
+    def _restore_device(self, name, saved):
+        combo = getattr(self, name)
+        if not isinstance(saved, dict) or saved.get("kind") not in ("cpu", "gpu"):
+            return True
+        candidates = []
+        exact = []
+        def normalized(value):
+            return str(value or "").strip().casefold()
+        for i in range(combo.count()):
+            key = self._device_identity(name, i)
+            if not key or key.get("kind") != saved["kind"]:
+                continue
+            if saved["kind"] == "cpu":
+                candidates.append(i)
+                continue
+            # UUID 存在時只接受同一個 UUID，不因 GPU0/GPU1 位置變更而改選其他卡。
+            if saved.get("uuid"):
+                if normalized(key.get("uuid")) == normalized(saved["uuid"]):
+                    exact.append(i)
+                continue
+            if (normalized(key.get("name")) != normalized(saved.get("name"))
+                    or key.get("vendor") != saved.get("vendor")
+                    or key.get("ambiguous")):
+                continue
+            candidates.append(i)
+            # DXGI LUID 可能在重新開機後變更；相同名稱／廠牌且唯一時才允許還原。
+            if saved.get("luid") and key.get("luid") == saved.get("luid"):
+                exact.append(i)
+        matches = exact or candidates
+        if len(matches) == 1:
+            combo.setCurrentIndex(matches[0])
+            return True
+        combo.setPlaceholderText("原處理設備無法確認，請重新選擇")
+        combo.setCurrentIndex(-1)
+        return False
+
+    def _read_preferences(self):
+        try:
+            raw = self._settings.value("preferences", "{}", type=str)
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _initialize_preferences(self):
+        """所有分頁元件建立後再還原，防止未建立的元件被存取。"""
+        self._saved_preferences = self._read_preferences() if self.remember_settings_check.isChecked() else {}
+        prefs = self._saved_preferences
+        missing = []
+        for name in self._PREF_COMBOS:
+            if name in prefs:
+                combo = getattr(self, name)
+                index = combo.findData(prefs[name])
+                if index >= 0:
+                    combo.setCurrentIndex(index)
+        for name, tab in self._PREF_DEVICES:
+            if name in prefs and not self._restore_device(name, prefs[name]):
+                missing.append(tab)
+        for name in self._PREF_CHECKS:
+            if isinstance(prefs.get(name), bool):
+                getattr(self, name).setChecked(prefs[name])
+        for name in self._PREF_PATHS:
+            value = prefs.get(name)
+            if isinstance(value, str) and value and Path(value).is_absolute():
+                # 不在開啟程式時嘗試建立使用者先前選擇的外接磁碟資料夾。
+                getattr(self, name).setText(value)
+        self.downloader.download_dir = Path(self.location_input.text())
+        self.downloader.output_dir = self.downloader.download_dir
+        self.subtitle.output_dir = Path(self.subtitle_output_input.text())
+        self.separator.output_dir = Path(self.separation_output_input.text())
+        self.update_downloader_config()
+        self.on_subtitle_language_changed()
+
+        # 還原完成才註冊變更訊號，避免啟動時覆寫已存的設定。
+        for name in self._PREF_COMBOS + tuple(n for n, _ in self._PREF_DEVICES):
+            getattr(self, name).currentIndexChanged.connect(self._schedule_preferences_save)
+        for name in self._PREF_CHECKS:
+            getattr(self, name).toggled.connect(self._schedule_preferences_save)
+        for name in self._PREF_PATHS:
+            getattr(self, name).textChanged.connect(self._schedule_preferences_save)
+        self.remember_settings_check.toggled.connect(self._on_remember_settings_changed)
+        if missing:
+            self.statusBar().showMessage("、".join(missing) + "：原處理設備已不存在或無法確認，請重新選擇。")
+            self.settings_save_status.setText("已還原設定；部分原處理設備無法確認，請重新選擇。")
+        elif prefs:
+            self.settings_save_status.setText("已還原上次設定。")
+        elif self.remember_settings_check.isChecked():
+            self.settings_save_status.setText("已啟用自動記憶設定。")
+        else:
+            self.settings_save_status.setText("已停用記憶設定；下次開啟使用預設值。")
+
+    def _schedule_preferences_save(self, *args):
+        if self.remember_settings_check.isChecked():
+            self._settings_timer.start()
+
+    def _on_remember_settings_changed(self, checked):
+        self._settings_timer.stop()
+        self._settings.setValue("remember_settings", checked)
+        if checked:
+            self._save_preferences()
+        else:
+            self._settings.remove("preferences")
+            self._saved_preferences = {}
+            self._settings.sync()
+            self.settings_save_status.setText(
+                "已停用記憶設定；下次開啟使用預設值。"
+                if self._settings.status() == QSettings.NoError else "無法寫入設定檔。"
+            )
+
+    def _save_preferences(self):
+        """短時間內多次選擇合併寫入，關閉視窗時再同步一次。"""
+        self._settings_timer.stop()
+        if not self.remember_settings_check.isChecked():
+            return
+        data = dict(self._saved_preferences)
+        for name in self._PREF_COMBOS:
+            combo = getattr(self, name)
+            if combo.currentIndex() >= 0:
+                data[name] = combo.currentData()
+        for name, _ in self._PREF_DEVICES:
+            identity = self._device_identity(name)
+            if identity is not None:
+                data[name] = identity
+            # 若之前的 GPU 暫時不存在，保留記憶，不將空選項覆蓋原有設備。
+        for name in self._PREF_CHECKS:
+            data[name] = getattr(self, name).isChecked()
+        for name in self._PREF_PATHS:
+            data[name] = getattr(self, name).text()
+        self._settings.setValue("remember_settings", True)
+        self._settings.setValue("preferences", json.dumps(data, ensure_ascii=False))
+        self._settings.sync()
+        if self._settings.status() == QSettings.NoError:
+            self._saved_preferences = data
+            self.settings_save_status.setText("設定已自動儲存。")
+        else:
+            self.settings_save_status.setText("儲存設定失敗，請檢查設定檔的寫入權限。")
+
     def create_settings_tab(self):
-        """建立設定分頁"""
+        """建立元件版本及記憶設定頁面。"""
         widget = QWidget()
-        layout = QVBoxLayout()
-        layout.addWidget(QLabel("⚙️ 設定功能\n(開發中...)", alignment=Qt.AlignCenter))
-        widget.setLayout(layout)
-        return widget
-    
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(10)
+        title = QLabel("⚙️ 設定")
+        title.setStyleSheet("font-size: 18px; font-weight: bold; padding: 10px;")
+        layout.addWidget(title)
+
+        memory_frame = QFrame()
+        memory_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        memory = QVBoxLayout(memory_frame)
+        memory_title = QLabel("記憶設定")
+        memory_title.setStyleSheet("font-weight: bold;")
+        memory.addWidget(memory_title)
+        self.remember_settings_check = QCheckBox("記憶上次設定（自動儲存）")
+        try:
+            remembered = self._settings.value("remember_settings", True, type=bool)
+        except (TypeError, ValueError):
+            remembered = True
+        self.remember_settings_check.setChecked(remembered)
+        memory.addWidget(self.remember_settings_check)
+        description = QLabel("記憶各分頁的畫質、設備、編碼器、語言、模型、格式、勾選選項與輸出資料夾。"
+                             "不保存影片網址、來源檔案、剪輯時間軸。")
+        description.setStyleSheet("color: #666;")
+        description.setWordWrap(True)
+        memory.addWidget(description)
+        config_path = QLabel("設定檔：" + self._settings.fileName())
+        config_path.setTextFormat(Qt.PlainText)
+        config_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        config_path.setWordWrap(True)
+        config_path.setStyleSheet("color: #666; font-size: 12px;")
+        memory.addWidget(config_path)
+        self.settings_save_status = QLabel("就緒")
+        self.settings_save_status.setStyleSheet("color: #666;")
+        self.settings_save_status.setWordWrap(True)
+        memory.addWidget(self.settings_save_status)
+        layout.addWidget(memory_frame)
+
+        versions_frame = QFrame()
+        versions_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        versions = QVBoxLayout(versions_frame)
+        head = QHBoxLayout()
+        heading = QLabel("元件版本")
+        heading.setStyleSheet("font-weight: bold;")
+        head.addWidget(heading)
+        head.addStretch()
+        self.refresh_versions_btn = QPushButton("重新整理")
+        self.refresh_versions_btn.setFixedWidth(100)
+        self.refresh_versions_btn.clicked.connect(self.refresh_component_versions)
+        head.addWidget(self.refresh_versions_btn)
+        versions.addLayout(head)
+        self.version_status_label = QLabel("開啟本分頁時會查詢本機版本，不會下載或更新任何工具。")
+        self.version_status_label.setWordWrap(True)
+        self.version_status_label.setStyleSheet("color: #666;")
+        versions.addWidget(self.version_status_label)
+        self.version_form = QFormLayout()
+        self.version_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.version_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self.version_form.setVerticalSpacing(9)
+        self.version_form.setHorizontalSpacing(20)
+        versions.addLayout(self.version_form)
+        layout.addWidget(versions_frame)
+        layout.addStretch()
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(widget)
+        return scroll
+
+    def _on_tab_changed(self, index):
+        if self.centralWidget().widget(index) is self.settings_tab_widget:
+            self.refresh_component_versions()
+
+    def refresh_component_versions(self):
+        if self._version_query_running:
+            return
+        self._version_query_running = True
+        self.refresh_versions_btn.setEnabled(False)
+        self.version_status_label.setText("正在查詢本機元件版本…")
+        paths = VersionPaths(
+            yt_dlp=Path(self.installer.get_yt_dlp_path()),
+            ffmpeg=Path(self.installer.get_ffmpeg_path()),
+            whisper_root=self.subtitle.app_root,
+            whisper_runtime=self.subtitle.runtime_dir,
+            whisper_models=self.subtitle.model_dir,
+            separation_model=self.separator.model_dir,
+            separation_name=SEPARATION_MODEL_NAME,
+            separation_revision=SEPARATION_MODEL_REVISION,
+            pyqt_version=PYQT_VERSION_STR,
+            qt_version=qVersion(),
+        )
+        def worker():
+            try:
+                rows = collect_component_versions(paths)
+            except Exception as exc:
+                rows = [("查詢失敗", str(exc))]
+            try:
+                self.settings_versions_signal.emit(rows)
+            except RuntimeError:
+                pass  # 視窗可能已關閉。
+        try:
+            threading.Thread(target=worker, name="component-versions", daemon=True).start()
+        except RuntimeError as exc:
+            self._on_component_versions([("查詢失敗", str(exc))])
+
+    @pyqtSlot(object)
+    def _on_component_versions(self, rows):
+        self._version_query_running = False
+        self.refresh_versions_btn.setEnabled(True)
+        while self.version_form.rowCount():
+            self.version_form.removeRow(0)
+        for name, version in rows:
+            label = QLabel(name)
+            label.setStyleSheet("font-weight: bold;")
+            value = QLabel(str(version))
+            value.setTextFormat(Qt.PlainText)
+            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            value.setWordWrap(True)
+            self.version_form.addRow(label, value)
+        self.version_status_label.setText(
+            "版本僅反映本機狀態；未下載的項目可於首次使用時安裝。"
+            if rows and rows[0][0] != "查詢失敗" else "版本查詢失敗，可按重新整理重試。"
+        )
+
     def stop_clip_action(self):
         """停止剪輯"""
         if self.editor.is_processing():

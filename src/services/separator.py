@@ -10,12 +10,17 @@ import ctypes
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from importlib import metadata
 from pathlib import Path
 
 import requests
@@ -114,6 +119,55 @@ def list_directml_adapters() -> list[Adapter]:
     return cards
 
 
+def _dependency_error(module, exc, app_root):
+    """區分套件未安裝、內部相依缺失及原生 DLL 載入問題。"""
+    missing = isinstance(exc, ModuleNotFoundError) and exc.name == module
+    label = "NumPy" if module == "numpy" else "ONNX Runtime"
+    names = ("numpy",) if module == "numpy" else (
+        "onnxruntime-directml", "onnxruntime", "onnxruntime-gpu"
+    )
+    versions = []
+    for name in names:
+        try:
+            versions.append(f"{name} {metadata.version(name)}")
+        except metadata.PackageNotFoundError:
+            pass
+        except Exception:
+            # 版本資訊僅供診斷，不應蓋過真正的 import 錯誤。
+            pass
+    heading = f"未找到 {label} 模組。" if missing else f"{label} 無法載入。"
+    details = [
+        heading,
+        f"原始錯誤：{type(exc).__name__}: {exc}",
+        f"Python：{platform.python_version()} ({platform.machine()}, {ctypes.sizeof(ctypes.c_void_p) * 8} 位元)",
+        f"執行檔：{sys.executable}",
+        "套件版本：" + ("、".join(versions) if versions else "未讀到套件安裝資訊"),
+    ]
+    if module == "onnxruntime" and len(versions) > 1:
+        details.append("偵測到多種 ONNX Runtime 發行套件，可能互相覆蓋。Windows x64 請只保留 onnxruntime-directml。")
+    if getattr(sys, "frozen", False):
+        details.append("目前為打包版 EXE。請在建置環境安裝 requirements.txt，再重新打包並包含 ONNX Runtime 原生 DLL。")
+    else:
+        details.append("請使用目前執行程式的 Python 安裝相依套件（PowerShell）：")
+        details.append(f'& "{sys.executable}" -m pip install -r "{Path(app_root) / "requirements.txt"}"')
+    if not missing and os.name == "nt":
+        details.append("若原始錯誤為 DLL load failed，請檢查 Microsoft Visual C++ Redistributable 與對應的 Python 位元架構。")
+    return RuntimeError("\n".join(details))
+
+
+def _load_dependencies(app_root):
+    # 保留明確 import，讓 PyInstaller 能分析這兩個依賴。
+    try:
+        import numpy as np
+    except Exception as exc:
+        raise _dependency_error("numpy", exc, app_root) from exc
+    try:
+        import onnxruntime as ort
+    except Exception as exc:
+        raise _dependency_error("onnxruntime", exc, app_root) from exc
+    return np, ort
+
+
 class AudioSeparator:
     def __init__(self, output_dir, app_root):
         self.output_dir = Path(output_dir)
@@ -125,6 +179,7 @@ class AudioSeparator:
         self._running = False
         self._process = None
         self._run_options = None
+        self.last_performance = None
 
     def set_progress_callback(self, callback):
         self._callback = callback
@@ -142,6 +197,7 @@ class AudioSeparator:
             if self._running:
                 return False
             self._cancel.clear()
+            self.last_performance = None
             self._running = True
             output = self.output_dir
             try:
@@ -326,14 +382,38 @@ class AudioSeparator:
         finally:
             trace.unlink(missing_ok=True)
 
-    def _infer(self, np, ort, session, mono):
-        # 輸入規格：48kHz 單聲道，中心 STFT、2048 FFT、480 hop、週期 Hann。
+    @staticmethod
+    def _transform_windows(np, length):
+        """固定窗長：Hann 窗與 iSTFT 正規化係數只計算一次。"""
         window = np.hanning(_FFT + 1)[:-1].astype(np.float32)
+        pad = _FFT // 2
+        frames = length // _HOP + 1
+        norm = np.zeros(_FFT + _HOP * (frames - 1), dtype=np.float32)
+        win2 = window * window
+        # 與原本的逐窗重疊加法順序完全相同，維持相同的浮點結果。
+        for i in range(frames):
+            begin = i * _HOP
+            norm[begin:begin + _FFT] += win2
+        return window, np.maximum(norm[pad:pad + length], 1e-11)
+
+    def _prepare_chunk(self, np, source, start, end, length, window):
+        """CPU 前處理：複製當前區段、混成 mono、對固定窗長做 STFT。"""
+        self._check_cancel()
+        # 不將 mmap 的 view 傳給其他執行緒，Windows 也能在取消後正常移除暫存檔。
+        chunk = np.array(source[start:end], dtype=np.float32, copy=True)
+        mono = chunk.mean(axis=1, dtype=np.float32)
+        if len(mono) < length:
+            mono = np.pad(mono, (0, length - len(mono)))
         pad = _FFT // 2
         padded = np.pad(mono, (pad, pad), mode="reflect" if len(mono) > pad else "constant")
         framed = np.lib.stride_tricks.sliding_window_view(padded, _FFT)[::_HOP]
         spec = np.fft.rfft(framed * window, n=_FFT, axis=1).T.astype(np.complex64)
         feed = np.ascontiguousarray(np.stack((spec.real, spec.imag), axis=-1)[None], dtype=np.float32)
+        self._check_cancel()
+        return start, end, chunk, mono, feed
+
+    def _run_inference(self, ort, session, feed):
+        """單一推論執行緒。DirectML Session 不可同時呼叫多個 Run。"""
         opts = ort.RunOptions()
         with self._lock:
             self._check_cancel()
@@ -344,70 +424,163 @@ class AudioSeparator:
             with self._lock:
                 self._run_options = None
         self._check_cancel()
-        if output.shape != feed.shape or not np.isfinite(output).all():
-            raise RuntimeError("語音分離模型輸出格式不符或包含無效數值。")
+        if output.shape != feed.shape:
+            raise RuntimeError("語音分離模型輸出格式不符。")
+        return output
+
+    def _restore_chunk(self, np, output, mono, window, norm):
+        """CPU 後處理：iSTFT、重疊相加與波形還原。"""
+        self._check_cancel()
+        if not np.isfinite(output).all():
+            raise RuntimeError("語音分離模型輸出包含無效數值。")
         correction = output[0, :, :, 0] + 1j * output[0, :, :, 1]
         frames = np.fft.irfft(correction.T, n=_FFT, axis=1).astype(np.float32)
-        # inverse STFT：逐窗重疊相加後除以 Hann 窗平方和。
         synthesis = np.zeros(_FFT + _HOP * (len(frames) - 1), dtype=np.float32)
-        norm = np.zeros_like(synthesis)
-        win2 = window * window
         for i, frame in enumerate(frames):
+            if i % 128 == 0:
+                self._check_cancel()
             begin = i * _HOP
             synthesis[begin:begin + _FFT] += frame * window
-            norm[begin:begin + _FFT] += win2
-        correction_wave = synthesis[pad:pad + len(mono)] / np.maximum(norm[pad:pad + len(mono)], 1e-11)
-        if len(correction_wave) < len(mono):
-            correction_wave = np.pad(correction_wave, (0, len(mono) - len(correction_wave)))
+        pad = _FFT // 2
+        correction_wave = synthesis[pad:pad + len(mono)] / norm
+        self._check_cancel()
         return (mono + correction_wave).astype(np.float32)
 
     def _separate(self, np, ort, session, raw, voice_file, bg_file, seconds, adapter):
-        count = raw.stat().st_size // 8  # 雙聲道 float32
-        if count == 0 or raw.stat().st_size % 8:
+        raw_size = raw.stat().st_size
+        count = raw_size // 8  # 雙聲道 float32
+        if count == 0 or raw_size % 8:
             raise RuntimeError("來源沒有可分離的音訊。")
+        started = time.perf_counter()
         source = np.memmap(raw, dtype="<f4", mode="r", shape=(count, 2))
         step = (seconds - (2 if seconds == 8 else 1)) * _RATE
         length = seconds * _RATE
         overlap = length - step
         pending = None
         verified = adapter is None
+        stats = {
+            "audio_seconds": count / _RATE,
+            "preprocess_seconds": 0.0,
+            "inference_seconds": 0.0,
+            "postprocess_seconds": 0.0,
+            "verification_seconds": 0.0,
+            "pipeline_seconds": 0.0,
+            "chunks": 0,
+            "pipelined": adapter is not None,
+        }
+
+        def bounds():
+            for start in range(0, count, step):
+                end = min(count, start + length)
+                yield start, end
+                if end == count:
+                    break
+
         try:
+            window, norm = self._transform_windows(np, length)
+            # 每個非末段的重疊長度固定，重複使用完全相同的交叉淡化係數。
+            weight = np.linspace(0, 1, overlap, dtype=np.float32)
+            inverse_weight = 1 - weight
             with voice_file.open("wb") as vocals, bg_file.open("wb") as background:
-                for start in range(0, count, step):
-                    self._check_cancel()
-                    end = min(count, start + length)
-                    chunk = np.asarray(source[start:end], dtype=np.float32)
-                    mono = chunk.mean(axis=1, dtype=np.float32)
-                    # 所有主要窗固定長度；最後一窗不足時補 0，避免 DML 反覆重新編譯新 shape。
-                    padded = np.pad(mono, (0, length - len(mono))) if len(mono) < length else mono
+                def prepare(start, end):
+                    t = time.perf_counter()
                     try:
-                        estimate = self._infer(np, ort, session, padded)[:len(mono)]
+                        return self._prepare_chunk(np, source, start, end, length, window)
+                    finally:
+                        stats["preprocess_seconds"] += time.perf_counter() - t
+
+                def infer(prepared):
+                    nonlocal verified
+                    self._check_cancel()
+                    try:
+                        t = time.perf_counter()
+                        try:
+                            output = self._run_inference(ort, session, prepared[4])
+                        finally:
+                            stats["inference_seconds"] += time.perf_counter() - t
                         if not verified:
-                            self._verify_gpu(session)
-                            verified = True
+                            t = time.perf_counter()
+                            try:
+                                self._verify_gpu(session)
+                                verified = True
+                            finally:
+                                stats["verification_seconds"] += time.perf_counter() - t
+                        return output
                     except Exception as exc:
                         self._check_cancel()
                         if adapter:
                             raise RuntimeError(f"DirectML 推論失敗：{exc} {_GPU_HINT}") from exc
                         raise
-                    if pending is not None:
-                        n = len(pending)
-                        weight = np.linspace(0, 1, n, dtype=np.float32)
-                        estimate[:n] = pending * (1 - weight) + estimate[:n] * weight
-                    final = end == count
-                    write_count = len(mono) if final else len(mono) - overlap
-                    voice = estimate[:write_count]
-                    # 殘差保留左右聲道：背景 + 單聲道人聲（複製至 L/R）可重建解碼後音訊。
-                    residual = chunk[:write_count] - voice[:, None]
-                    vocals.write(voice.astype("<f4", copy=False).tobytes())
-                    background.write(residual.astype("<f4", copy=False).tobytes())
-                    pending = None if final else estimate[-overlap:].copy()
-                    pct = 10 + int((start + write_count) / count * 80)
-                    self._emit(pct, f"正在分離語音與背景… {int((start + write_count) / count * 100)}%")
-                    if final:
-                        break
+
+                def restore_and_write(prepared, output):
+                    nonlocal pending
+                    t = time.perf_counter()
+                    try:
+                        self._check_cancel()
+                        start, end, chunk, mono, _feed = prepared
+                        estimate = self._restore_chunk(np, output, mono, window, norm)[:len(chunk)]
+                        # 後處理只由一個執行緒依原順序執行，交叉淡化不會亂序。
+                        if pending is not None:
+                            n = len(pending)
+                            estimate[:n] = pending * inverse_weight[:n] + estimate[:n] * weight[:n]
+                        final = end == count
+                        write_count = len(chunk) if final else len(chunk) - overlap
+                        voice = estimate[:write_count]
+                        # 殘差保留左右聲道：背景 + 複製至 L/R 的人聲可重建原音訊。
+                        residual = chunk[:write_count] - voice[:, None]
+                        self._check_cancel()
+                        vocals.write(voice.astype("<f4", copy=False).tobytes())
+                        background.write(residual.astype("<f4", copy=False).tobytes())
+                        pending = None if final else estimate[-overlap:].copy()
+                        stats["chunks"] += 1
+                        pct = 10 + int((start + write_count) / count * 80)
+                        self._emit(pct, f"正在分離語音與背景… {int((start + write_count) / count * 100)}%")
+                    finally:
+                        stats["postprocess_seconds"] += time.perf_counter() - t
+
+                if adapter is None:
+                    # CPU-only ORT 本身已使用執行緒池；不額外與其爭用 CPU 核心。
+                    # 仍享有窗函數及正規化快取帶來的改善。
+                    for start, end in bounds():
+                        prepared = prepare(start, end)
+                        restore_and_write(prepared, infer(prepared))
+                else:
+                    # GPU 流水線：
+                    # CPU 前處理下一段 | 本工作執行緒推論當前段 | CPU 後處理上一段。
+                    # 每個 CPU 階段只允許一項尚未消耗的工作；不隨影片長度累積陣列。
+                    # 推論全程由建立 Session 的原本工作執行緒呼叫。
+                    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="separation-pre") as pre_pool, \
+                         ThreadPoolExecutor(max_workers=1, thread_name_prefix="separation-post") as post_pool:
+                        segments = iter(bounds())
+                        pre_future = pre_pool.submit(prepare, *next(segments))
+                        post_future = None
+                        while pre_future is not None:
+                            self._check_cancel()
+                            prepared = pre_future.result()
+                            next_bounds = next(segments, None)
+                            pre_future = pre_pool.submit(prepare, *next_bounds) if next_bounds else None
+
+                            # 如果上一段已經失敗，先回報，避免啟動不必要的 GPU 工作。
+                            if post_future is not None and post_future.done():
+                                post_future.result()
+                                post_future = None
+
+                            output = infer(prepared)
+                            # GPU 運算期間上一段可同時做 iSTFT、寫入檔案。
+                            # 開始下一個後處理之前，等待上一段完成以維持合併順序。
+                            if post_future is not None:
+                                post_future.result()
+                            self._check_cancel()
+                            post_future = post_pool.submit(restore_and_write, prepared, output)
+
+                        if post_future is not None:
+                            post_future.result()
+                    # Executor 已等待所有進行中的工作退出，才關檔和釋放 mmap。
+                self._check_cancel()
         finally:
-            del source  # Windows 上釋放 mmap，才能刪除暫存資料夾。
+            del source
+        stats["pipeline_seconds"] = time.perf_counter() - started
+        return stats
 
     def _publish(self, source, generated, folder, fmt):
         # 兩檔配對命名，不覆蓋現有檔案，失敗／取消會清除本次建立的部分檔案。
@@ -436,6 +609,7 @@ class AudioSeparator:
 
     def _run(self, config, ffmpeg_path, folder):
         state, message, progress = "失敗", "語音分離失敗", 0
+        started = time.perf_counter()
         try:
             self._check_cancel()
             source = Path(config.source).expanduser().resolve()
@@ -443,29 +617,32 @@ class AudioSeparator:
                 raise RuntimeError("來源影片或音訊不存在。")
             if config.output_format not in ("wav", "flac", "mp3") or config.window_seconds not in (4, 8):
                 raise RuntimeError("輸出格式或分段設定不支援。")
-            try:
-                import numpy as np
-                import onnxruntime as ort
-            except ImportError as exc:
-                raise RuntimeError("缺少 NumPy 或 ONNX Runtime，請依 requirements.txt 安裝相依套件。") from exc
+            self._emit(0, "正在檢查 NumPy 與 ONNX Runtime…")
+            np, ort = _load_dependencies(self.app_root)
             ffmpeg = self._ffmpeg(ffmpeg_path)
             self._emit(0, "正在檢查處理設備…")
             providers = self._provider(ort, config.adapter)
+            t = time.perf_counter()
             model = self._model()
+            model_seconds = time.perf_counter() - t
             self._check_cancel()
             folder.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".separation-", dir=folder) as tmp:
                 work = Path(tmp)
                 self._emit(5, "正在擷取來源音訊（48 kHz）…")
                 raw = work / "input.f32"
+                t = time.perf_counter()
                 self._execute([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                                "-i", str(source), "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(_RATE),
                                "-f", "f32le", str(raw)], work)
+                decode_seconds = time.perf_counter() - t
                 self._emit(10, f"正在初始化模型（{config.adapter.name if config.adapter else 'CPU'}）…")
+                t = time.perf_counter()
                 session = self._session(ort, model, config.adapter, providers, work)
+                session_init_seconds = time.perf_counter() - t
                 try:
                     voice, background = work / "voice.f32", work / "background.f32"
-                    self._separate(np, ort, session, raw, voice, background, config.window_seconds, config.adapter)
+                    stats = self._separate(np, ort, session, raw, voice, background, config.window_seconds, config.adapter)
                 finally:
                     del session
                 self._check_cancel()
@@ -475,14 +652,41 @@ class AudioSeparator:
                        "flac": ["-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"],
                        "mp3": ["-c:a", "libmp3lame", "-b:a", "320k"]}[fmt]
                 files = []
+                t = time.perf_counter()
                 for path, channels in ((voice, 1), (background, 2)):
                     out = path.with_suffix("." + fmt)
                     self._execute([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                                    "-f", "f32le", "-ar", str(_RATE), "-ac", str(channels), "-i", str(path),
                                    *enc, str(out)], work)
                     files.append(out)
+                encode_seconds = time.perf_counter() - t
+                t = time.perf_counter()
                 targets = self._publish(source, files, folder, fmt)
-                progress, state, message = 100, "完成", "語音分離完成：" + "、".join(p.name for p in targets)
+                stats.update(model_seconds=model_seconds, decode_seconds=decode_seconds,
+                             session_init_seconds=session_init_seconds, encode_seconds=encode_seconds,
+                             publish_seconds=time.perf_counter() - t,
+                             total_seconds=time.perf_counter() - started)
+                stats["realtime_speed"] = stats["audio_seconds"] / max(stats["total_seconds"], 1e-9)
+                self.last_performance = stats
+                # 三個階段的時間是各自累積的耗時，不可直接相加當作流水線總耗時。
+                if sys.stdout is not None:
+                    try:
+                        print(
+                            "[語音分離效能] "
+                            f"CPU 前處理 {stats['preprocess_seconds']:.2f}s | "
+                            f"模型推論 {stats['inference_seconds']:.2f}s | "
+                            f"CPU 後處理 {stats['postprocess_seconds']:.2f}s | "
+                            f"分離階段 {stats['pipeline_seconds']:.2f}s | "
+                            f"總耗時 {stats['total_seconds']:.2f}s | "
+                            f"{stats['realtime_speed']:.2f}× 即時速度",
+                            flush=True,
+                        )
+                    except (OSError, UnicodeError, ValueError):
+                        pass
+                progress, state, message = 100, "完成", (
+                    "語音分離完成：" + "、".join(p.name for p in targets)
+                    + f"（{stats['total_seconds']:.1f} 秒，{stats['realtime_speed']:.2f}× 即時）"
+                )
         except InterruptedError:
             state, message = "取消", "已停止語音分離"
         except Exception as exc:
