@@ -6,6 +6,8 @@
 
 本程式以Windows+NVIDIA GPU測試為主，其他平台或硬體有問題歡迎[回報](https://github.com/SoloClip/clip-toolbox/issues/new)，有任何建議也可以提出
 
+下載連結：[點我](https://github.com/SoloClip/clip-toolbox/releases)
+
 所有核心工作都由本機執行：下載使用 [yt-dlp](https://github.com/yt-dlp/yt-dlp)、剪輯使用 [FFmpeg](https://ffmpeg.org/)、字幕使用 [whisper.cpp](https://github.com/ggml-org/whisper.cpp)、語音分離使用 ONNX Runtime。下載影片、工具、模型及版本查詢需要連網；剪輯、字幕轉錄與語音分離皆在本機處理，不需要將選取的本機影音檔案上傳至雲端服務。
 
 ---
