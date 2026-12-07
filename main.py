@@ -238,10 +238,14 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import QIcon, QPixmap, QImage, QPainter, QColor, QPen
 
 from src.services.installer import ToolInstaller
-from src.services.downloader import VideoDownloader, QualityOption, QUALITY_OPTIONS
+from src.services.downloader import (
+    VideoDownloader, QualityOption, QUALITY_OPTIONS,
+    AUDIO_FORMAT_OPTIONS, DEFAULT_AUDIO_FORMAT, get_audio_format_option,
+)
 from src.services.editor import VideoEditor, EncoderType, ProcessingDevice, get_gpu_vendor
 from src.services.subtitle import (
-    SubtitleGenerator, SubtitleConfig, LANGUAGE_OPTIONS, MODEL_OPTIONS, FORMAT_OPTIONS, list_vulkan_devices
+    SubtitleGenerator, SubtitleConfig, LANGUAGE_OPTIONS, MODEL_OPTIONS, FORMAT_OPTIONS, list_vulkan_devices,
+    default_thread_count,
 )
 from src.services.separator import (
     AudioSeparator, SeparationConfig, list_directml_adapters,
@@ -1037,6 +1041,27 @@ class MainWindow(QMainWindow):
         
         quality_layout.addWidget(quality_label)
         quality_layout.addWidget(self.quality_combo)
+
+        # 只下載音訊：勾選後改用音訊格式，畫質等影片選項不適用
+        audio_layout = QHBoxLayout()
+        audio_layout.setContentsMargins(0, 5, 0, 0)
+        self.cb_audio_only = QCheckBox("只下載音訊")
+        self.cb_audio_only.setChecked(False)
+        audio_format_label = QLabel("音訊格式:")
+        self.audio_format_combo = QComboBox()
+        for opt in AUDIO_FORMAT_OPTIONS:
+            self.audio_format_combo.addItem(opt.label, opt.value)
+        self.audio_format_combo.setCurrentIndex(
+            self.audio_format_combo.findData(DEFAULT_AUDIO_FORMAT))
+        self.audio_format_combo.setMinimumWidth(220)
+        self.audio_format_combo.setStyleSheet(COMBO_STYLE)
+        audio_layout.addWidget(self.cb_audio_only)
+        audio_layout.addSpacing(20)
+        audio_layout.addWidget(audio_format_label)
+        audio_layout.addWidget(self.audio_format_combo)
+        audio_layout.addStretch()
+        quality_layout.addLayout(audio_layout)
+
         quality_frame.setLayout(quality_layout)
         main_layout.addWidget(quality_frame)
         
@@ -1099,6 +1124,11 @@ class MainWindow(QMainWindow):
         advanced_layout.addWidget(checkbox_container)
         advanced_frame.setLayout(advanced_layout)
         main_layout.addWidget(advanced_frame)
+
+        # 還原記憶設定時 setChecked／setCurrentIndex 也會觸發，介面狀態保持一致
+        self.cb_audio_only.toggled.connect(self.update_download_mode_ui)
+        self.audio_format_combo.currentIndexChanged.connect(self.update_download_mode_ui)
+        self.update_download_mode_ui()
         
         # 下載按鈕
         self.download_btn = QPushButton("開始下載")
@@ -1217,12 +1247,25 @@ class MainWindow(QMainWindow):
             print("下載失敗，請檢查 yt-dlp 是否已安裝")
             self.download_btn.setEnabled(True)
     
+    def update_download_mode_ui(self, *args):
+        """依「只下載音訊」切換可用選項；勾選狀態本身不變，取消勾選後即恢復。"""
+        audio_only = self.cb_audio_only.isChecked()
+        audio = get_audio_format_option(self.audio_format_combo.currentData())
+        self.audio_format_combo.setEnabled(audio_only)
+        for widget in (self.quality_combo, self.cb_avoid_vp09, self.cb_merge_format):
+            widget.setEnabled(not audio_only)
+        self.cb_writethumbnail.setEnabled(not audio_only or audio.supports_thumbnail)
+
     def update_downloader_config(self):
         """更新下載器配置"""
         # 取得選中的畫質
         quality_index = self.quality_combo.currentIndex()
         self.downloader.selected_quality = self.quality_combo.itemData(quality_index)
-        
+
+        # 只下載音訊
+        self.downloader.audio_only = self.cb_audio_only.isChecked()
+        self.downloader.audio_format = self.audio_format_combo.currentData() or DEFAULT_AUDIO_FORMAT
+
         # 更新勾選框狀態
         self.downloader.checkboxes = {
             "writethumbnail": self.cb_writethumbnail.isChecked(),
@@ -1914,7 +1957,25 @@ class MainWindow(QMainWindow):
         self.subtitle_vad_check = QCheckBox("啟用 VAD 語音偵測（減少靜音及背景音樂產生的錯誤字幕）")
         self.subtitle_vad_check.setChecked(True)
         self.subtitle_vad_check.setToolTip("可能略過極輕微或很短的語音；若漏字可取消勾選重試。")
-        layout.addWidget(self.subtitle_vad_check)
+        # 上限為邏輯處理器數量，超過只會互相搶資源；搬到核心較少的電腦時，還原值會自動夾到上限。
+        max_threads = default_thread_count()
+        self.subtitle_threads_spin = QSpinBox()
+        self.subtitle_threads_spin.setRange(1, max_threads)
+        self.subtitle_threads_spin.setValue(max_threads)
+        self.subtitle_threads_spin.setMinimumHeight(32)
+        self.subtitle_threads_spin.setMinimumWidth(80)
+        self.subtitle_threads_spin.setToolTip(
+            f"預設使用全部 {max_threads} 個執行緒；轉錄時若電腦太卡可調低。"
+            "使用 CPU 時影響最大，使用 GPU 時影響較小。"
+        )
+        threads_label = QLabel(f"CPU 執行緒數（最多 {max_threads}）:")
+        threads_label.setToolTip(self.subtitle_threads_spin.toolTip())
+        vad_row = QHBoxLayout()
+        vad_row.addWidget(self.subtitle_vad_check)
+        vad_row.addStretch()
+        vad_row.addWidget(threads_label)
+        vad_row.addWidget(self.subtitle_threads_spin)
+        layout.addLayout(vad_row)
         note = QLabel(
             "macOS / Windows ARM64 使用隨程式內附的 Whisper.cpp（CPU）；首次輸出只需下載模型。"
             if sys.platform == "darwin" or windows_arm else
@@ -2029,7 +2090,8 @@ class MainWindow(QMainWindow):
         for control in (self.subtitle_source_input, self.subtitle_browse_btn,
                         self.subtitle_language_combo, self.subtitle_format_combo,
                         self.subtitle_device_combo, self.subtitle_model_combo,
-                        self.subtitle_vad_check, self.subtitle_output_browse_btn):
+                        self.subtitle_vad_check, self.subtitle_threads_spin,
+                        self.subtitle_output_browse_btn):
             control.setEnabled(not running)
         self.on_subtitle_language_changed()
 
@@ -2053,6 +2115,7 @@ class MainWindow(QMainWindow):
                          and self.subtitle_traditional_check.isEnabled()),
             vendor=vendor, gpu_name=gpu_name, gpu_uuid=uuid, ambiguous_gpu=ambiguous,
             vad=self.subtitle_vad_check.isChecked(),
+            threads=self.subtitle_threads_spin.value(),
         )
         self._set_subtitle_running(True)
         self.subtitle_progress_bar.setValue(0)
@@ -2340,7 +2403,7 @@ class MainWindow(QMainWindow):
 
     # 記憶的是使用者選項，不是影片網址、來源檔案或某段影片的時間軸。
     _PREF_COMBOS = (
-        "quality_combo", "encoder_combo",
+        "quality_combo", "audio_format_combo", "encoder_combo",
         "subtitle_language_combo", "subtitle_format_combo", "subtitle_model_combo",
         "separation_format_combo", "separation_window_combo",
     )
@@ -2350,9 +2413,10 @@ class MainWindow(QMainWindow):
         ("separation_device_combo", "語音分離"),
     )
     _PREF_CHECKS = (
-        "cb_writethumbnail", "cb_avoid_vp09", "cb_retries", "cb_merge_format",
+        "cb_writethumbnail", "cb_avoid_vp09", "cb_retries", "cb_merge_format", "cb_audio_only",
         "subtitle_traditional_check", "subtitle_vad_check",
     )
+    _PREF_SPINS = ("subtitle_threads_spin",)
     # 四個預設路徑都以程式所在位置為基準，與自訂絕對路徑分開保存。
     _DEFAULT_OUTPUT_SUBDIRS = {
         "location_input": "downloads",
@@ -2499,6 +2563,11 @@ class MainWindow(QMainWindow):
         for name in self._PREF_CHECKS:
             if isinstance(prefs.get(name), bool):
                 getattr(self, name).setChecked(prefs[name])
+        for name in self._PREF_SPINS:
+            value = prefs.get(name)
+            # bool 是 int 的子類別，需排除；超出範圍由 QSpinBox 自動夾到上下限。
+            if isinstance(value, int) and not isinstance(value, bool):
+                getattr(self, name).setValue(value)
         legacy_defaults = self._legacy_default_output_fields(prefs)
         for name in self._PREF_PATHS:
             value = prefs.get(name)
@@ -2524,6 +2593,8 @@ class MainWindow(QMainWindow):
             getattr(self, name).currentIndexChanged.connect(self._schedule_preferences_save)
         for name in self._PREF_CHECKS:
             getattr(self, name).toggled.connect(self._schedule_preferences_save)
+        for name in self._PREF_SPINS:
+            getattr(self, name).valueChanged.connect(self._schedule_preferences_save)
         for name in self._PREF_PATHS:
             getattr(self, name).textChanged.connect(self._schedule_preferences_save)
         self.remember_settings_check.toggled.connect(self._on_remember_settings_changed)
@@ -2572,6 +2643,8 @@ class MainWindow(QMainWindow):
             # 若之前的 GPU 暫時不存在，保留記憶，不將空選項覆蓋原有設備。
         for name in self._PREF_CHECKS:
             data[name] = getattr(self, name).isChecked()
+        for name in self._PREF_SPINS:
+            data[name] = getattr(self, name).value()
         for name in self._PREF_PATHS:
             value = getattr(self, name).text()
             if (not value or not Path(value).is_absolute()
@@ -2612,7 +2685,7 @@ class MainWindow(QMainWindow):
             remembered = True
         self.remember_settings_check.setChecked(remembered)
         memory.addWidget(self.remember_settings_check)
-        description = QLabel("記憶各分頁的畫質、設備、編碼器、語言、模型、格式、勾選選項與輸出資料夾。"
+        description = QLabel("記憶各分頁的畫質、設備、編碼器、語言、模型、格式、執行緒數、勾選選項與輸出資料夾。"
                              "預設輸出位置跟隨程式所在資料夾；自訂位置保留絕對路徑。"
                              "不保存影片網址、來源檔案、剪輯時間軸。")
         description.setStyleSheet("color: #666;")

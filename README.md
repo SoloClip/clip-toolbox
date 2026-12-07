@@ -17,7 +17,7 @@
 | 分頁 | 功能 | 底層工具 |
 |------|------|----------|
 | 🏠 首頁 | 顯示歡迎畫面；若 yt-dlp 或 FFmpeg 缺少，會顯示工具狀態 | — |
-| 📥 下載影片 | 貼上影片／播放清單網址，選擇畫質後下載，[支援的網站一覽](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)| yt-dlp、FFmpeg |
+| 📥 下載影片 | 貼上影片／播放清單網址，選擇畫質後下載，或只下載音訊，[支援的網站一覽](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)| yt-dlp、FFmpeg |
 | ✂️ 剪輯影片 | 拖曳時間軸選取區段，預覽影格，用 CPU 或 GPU 重新編碼輸出 | FFmpeg |
 | 📝 字幕轉錄 | 將影片／音訊的語音辨識為字幕檔 | whisper.cpp、Silero VAD、OpenCC |
 | 🎵 語音分離 | 將語音與背景音樂／環境音分離成兩個音訊檔 | Inworld Voice Isolator (ONNX) |
@@ -26,6 +26,7 @@
 ### 📥 下載影片
 
 - 畫質選項：最高畫質、最低畫質、4K (2160p)、1440p、1080p、720p、480p、360p、240p
+- **只下載音訊**：可選 MP3（預設）、M4A (AAC)、Opus、FLAC、WAV；以最高音質轉檔，WAV 不支援嵌入縮圖。勾選後畫質、避免 VP09、合併格式等影片選項會停用
 - 進階選項（預設皆啟用）：
   - **下載並嵌入縮圖**
   - **避免 VP09 編碼**：部分剪輯軟體無法良好支援 VP09 影片
@@ -52,6 +53,7 @@
 - 辨識語言：預設中文，另含英文、日文、韓文、粵語與自動偵測等多國語言；粵語僅能搭配 `turbo`、`turbo Q5`、`large-v3`、`large-v3 Q5` 模型
 - Whisper 模型：`turbo`（預設）、`turbo Q5`、`large-v3`、`large-v3 Q5`、`large-v2`、`medium`、`small`、`base`、`tiny`
 - 處理設備：依 Vulkan 實際偵測到的 GPU（NVIDIA / AMD / Intel）或 CPU，預設選擇 GPU0
+- **CPU 執行緒數**：預設使用全部執行緒（Whisper.cpp 本身預設只用 4 個），可依需求調低，避免轉錄時其他程式變卡；使用 CPU 處理時影響最大
 - **VAD 語音偵測**（Silero VAD，預設啟用）：減少靜音與背景音樂造成的錯誤字幕；若發現漏字，可取消勾選後重試
 - **避免輸出簡體中文**（預設啟用）：以 OpenCC 將簡體轉為繁體；僅在辨識語言為中文或粵語時可用
 - 輸出格式：SRT（預設）、WebVTT、純文字 (.txt)、TSV、JSON、全部格式

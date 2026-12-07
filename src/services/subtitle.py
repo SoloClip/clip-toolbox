@@ -106,6 +106,13 @@ class SubtitleConfig:
     gpu_uuid: str = ""
     ambiguous_gpu: bool = False
     vad: bool = True
+    # 0 表示使用全部 CPU 執行緒；whisper-cli 自身預設只用 4 個。
+    threads: int = 0
+
+
+def default_thread_count():
+    """全部 CPU 執行緒（邏輯處理器）數量。"""
+    return max(1, os.cpu_count() or 1)
 
 
 @dataclass(frozen=True)
@@ -566,6 +573,9 @@ class SubtitleGenerator:
                 raise RuntimeError("粵語請選用 large-v3 或 turbo 模型。")
             if config.vendor not in ("cpu", "nvidia", "amd", "intel"):
                 raise RuntimeError("所選 GPU 不支援目前的 Vulkan 後端。" + _GPU_HINT)
+            if isinstance(config.threads, bool) or not isinstance(config.threads, int) or config.threads < 0:
+                raise RuntimeError("執行緒數必須是正整數。")
+            threads = config.threads or default_thread_count()
             self._check_cancel()
             self._emit(0, "正在檢查 Whisper.cpp 與處理設備…")
             convert = self._converter() if config.traditional and config.language in ("zh", "yue") else None
@@ -604,6 +614,7 @@ class SubtitleGenerator:
                 command = [
                     str(exe), "--model", self._relative(model, work), "--file", "audio.wav",
                     "--language", config.language, "--output-file", "result",
+                    "--threads", str(threads),
                     "--output-json-full" if config.output_format in ("json", "all") else "--output-json",
                     "--print-progress", "--temperature", "0", "--no-fallback", "--no-speech-thold", "0.3",
                     "--logprob-thold", "-0.7", "--max-context", "0", "--max-len", "42",

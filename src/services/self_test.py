@@ -111,6 +111,12 @@ def check_gui(module, root, app):
             require(window.separation_format_combo.currentData() == "mp3", "語音分離預設不是 MP3")
             require(window.subtitle_language_combo.currentData() == "zh", "字幕預設不是中文")
             require(window.subtitle_format_combo.currentData() == "srt", "字幕預設不是 SRT")
+            require(not window.cb_audio_only.isChecked(), "預設不應只下載音訊")
+            require(window.audio_format_combo.currentData() == "mp3", "音訊下載預設不是 MP3")
+            require(not window.audio_format_combo.isEnabled(), "未勾選只下載音訊時格式選單應停用")
+            all_threads = max(1, os.cpu_count() or 1)
+            require(window.subtitle_threads_spin.value() == all_threads, "字幕執行緒預設不是全部 CPU 執行緒")
+            require(window.subtitle_threads_spin.maximum() == all_threads, "字幕執行緒上限不是 CPU 執行緒數")
             require(window.cb_avoid_vp09.toolTip() == "部分剪輯軟體無法很好支援VP09影片",
                     "VP09 提示文字遺失")
             require(window.remember_settings_check.isChecked(), "預設未啟用記憶設定")
@@ -127,6 +133,7 @@ def check_gui(module, root, app):
             index = window.subtitle_format_combo.findData("vtt")
             require(index >= 0, "缺少 WebVTT")
             window.subtitle_format_combo.setCurrentIndex(index)
+            window.subtitle_threads_spin.setValue(1)
             window._save_preferences()
             prefs = window._read_preferences()
             for field, folder in window._DEFAULT_OUTPUT_SUBDIRS.items():
@@ -149,6 +156,7 @@ def check_gui(module, root, app):
             reopened = create()
             try:
                 require(reopened.subtitle_format_combo.currentData() == "vtt", "重開視窗未還原設定")
+                require(reopened.subtitle_threads_spin.value() == 1, "重開視窗未還原字幕執行緒數")
                 for field, folder in reopened._DEFAULT_OUTPUT_SUBDIRS.items():
                     expected = custom if field == "output_path_input" else moved / "output" / folder
                     require(Path(getattr(reopened, field).text()) == expected,

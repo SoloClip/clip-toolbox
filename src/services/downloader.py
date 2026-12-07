@@ -77,6 +77,35 @@ QUALITY_OPTIONS: List[QualityOption] = [
 ]
 
 
+@dataclass
+class AudioFormatOption:
+    """只下載音訊時的輸出格式"""
+    value: str
+    label: str
+    # 優先選擇與目標相同編碼的音軌，可直接複製不必重新編碼。
+    format_selector: str = "ba/b"
+    # yt-dlp 只能把縮圖嵌入部分音訊容器，WAV 不支援。
+    supports_thumbnail: bool = True
+
+
+AUDIO_FORMAT_OPTIONS: List[AudioFormatOption] = [
+    AudioFormatOption("mp3", "MP3"),
+    AudioFormatOption("m4a", "M4A (AAC)", "ba[ext=m4a]/ba/b"),
+    AudioFormatOption("opus", "Opus", "ba[acodec^=opus]/ba/b"),
+    AudioFormatOption("flac", "FLAC"),
+    AudioFormatOption("wav", "WAV (不支援嵌入縮圖)", supports_thumbnail=False),
+]
+DEFAULT_AUDIO_FORMAT = "mp3"
+
+
+def get_audio_format_option(value: str) -> AudioFormatOption:
+    """取得音訊格式設定；未知的值改用預設 MP3。"""
+    for option in AUDIO_FORMAT_OPTIONS:
+        if option.value == value:
+            return option
+    return get_audio_format_option(DEFAULT_AUDIO_FORMAT)
+
+
 class VideoDownloader:
     """影片下載器"""
 
@@ -100,6 +129,10 @@ class VideoDownloader:
 
         # 畫質選擇
         self.selected_quality: str = "best"
+
+        # 只下載音訊及其輸出格式
+        self.audio_only: bool = False
+        self.audio_format: str = DEFAULT_AUDIO_FORMAT
 
         # 勾選框狀態 (僅包含 UI 中實際使用的鍵)
         self.checkboxes: Dict[str, bool] = {
@@ -176,6 +209,17 @@ class VideoDownloader:
         if not self.checkboxes.get("merge_output_format", True):
             opts.pop("merge_output_format", None)
 
+        if self.audio_only:
+            # 畫質、VP09 與合併格式只影響影片，音訊模式改由 FFmpeg 轉成指定格式。
+            audio = get_audio_format_option(self.audio_format)
+            opts["format"] = audio.format_selector
+            opts["extract_audio"] = True
+            opts["audio_format"] = audio.value
+            opts.pop("merge_output_format", None)
+            if not audio.supports_thumbnail:
+                opts.pop("writethumbnail", None)
+            return opts
+
         # 內建畫質選項需包含音訊，並遵守所選解析度上限。
         quality = self.selected_quality or "best"
         codec_filter = ""
@@ -229,6 +273,11 @@ class VideoDownloader:
 
         if opts.get("consoletitle"):
             cmd.append("--console-title")
+
+        if opts.get("extract_audio"):
+            # 0 為最高音質（MP3 為 VBR V0）；FLAC／WAV 等無損格式會忽略此值。
+            cmd.extend(["-x", "--audio-format", opts["audio_format"],
+                        "--audio-quality", "0"])
 
         if opts.get("writethumbnail"):
             cmd.append("--embed-thumbnail")
@@ -313,7 +362,8 @@ class VideoDownloader:
                             if current != last_progress:
                                 self._report_progress(progress, "正在下載...", speed)
                                 last_progress = current
-                    elif line.startswith(("[Merger]", "[Metadata]", "[EmbedThumbnail]", "[Fixup", "[Concat]")):
+                    elif line.startswith(("[Merger]", "[Metadata]", "[EmbedThumbnail]", "[Fixup", "[Concat]",
+                                          "[ExtractAudio]", "[ThumbnailsConvertor]")):
                         self._report_progress(99, "正在處理影片／音訊...", "處理中")
 
             if self._cancel_event.is_set():

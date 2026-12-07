@@ -70,6 +70,21 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@v6
 
+      # 推送版本 tag 時，先確認 release notes 已更新到這一版，
+      # 避免建置完成後才發佈空白或上一版的更新內容。
+      - name: Verify release notes for this tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          if [ ! -s release-notes.md ]; then
+            echo "::error file=release-notes.md::release-notes.md 是空的，請先寫好 $GITHUB_REF_NAME 的更新內容"
+            exit 1
+          fi
+          if ! grep -qF "$GITHUB_REF_NAME" release-notes.md; then
+            echo "::error file=release-notes.md::release-notes.md 沒有提到 $GITHUB_REF_NAME，可能還是上一版的內容"
+            exit 1
+          fi
+
       - name: Verify required icon assets and licenses
         shell: bash
         run: |
@@ -427,6 +442,13 @@ jobs:
       contents: write
 
     steps:
+      # 只取出 release-notes.md。actions/checkout 會清空工作目錄，必須在下載安裝包之前執行。
+      - name: Checkout release notes
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: release-notes.md
+          sparse-checkout-cone-mode: false
+
       - name: Download all platform packages
         uses: actions/download-artifact@v8
         with:
@@ -453,4 +475,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "$GITHUB_REF_NAME" \
+            --notes-file release-notes.md \
             --generate-notes
