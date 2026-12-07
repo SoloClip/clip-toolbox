@@ -1,0 +1,53 @@
+name: Retry jobs that never got a runner
+
+# GitHub 託管機器容量不足時（常見於 macOS arm64），工作可能排不到機器就被取消，
+# workflow 本身無法設定成無限等待。此 workflow 在建置結束後檢查，
+# 只有「排不到機器」的工作才自動 Re-run failed jobs（最多 3 次，詳見 ci/retry_unassigned.sh）。
+# 推 tag 的執行重跑時，會連帶補跑依賴它的 Release job。
+on:
+  workflow_run:
+    # 必須與 build.yml 的 name 完全一致。
+    workflows: ["Build and Release VideoToolbox"]
+    types: [completed]
+
+  # 也可手動指定某次執行，例如此 workflow 上線前就已失敗的那次。
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "要檢查並重跑的 workflow run ID（執行頁面網址中 /runs/ 後面的數字）"
+        required: true
+
+permissions:
+  actions: write   # 讀取工作清單、重跑
+  checks: read     # 讀取 annotations（判斷是否排不到機器）
+  contents: read   # 取出重試腳本
+
+# 同一次建置只允許一個重試管理工作，避免重複重跑。
+concurrency:
+  group: retry-unassigned-${{ github.event.workflow_run.id || inputs.run_id }}
+
+jobs:
+  retry:
+    name: Re-run jobs that never acquired a runner
+    # 只在第 1 次執行結束時啟動；之後的重試都由同一個工作在內部處理，不會重複觸發。
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt == 1)
+    runs-on: ubuntu-24.04
+    # 每次重跑都要等完整建置（約 65 分鐘）加上等待時間；GitHub 託管工作上限為 360 分鐘。
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout retry script
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: ci/retry_unassigned.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Re-run jobs that never acquired a runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        run: bash ci/retry_unassigned.sh
