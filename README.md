@@ -150,7 +150,8 @@ source .venv/bin/activate
 ### 2. 安裝相依套件
 
 ```bash
-pip install PyQt5 requests numpy opencc-python-reimplemented
+# PyQt5 請固定 5.15.11；5.15.12 有記憶體錯誤，會在啟動時當機
+pip install PyQt5==5.15.11 requests numpy opencc-python-reimplemented
 ```
 
 若專案內附有 `requirements.txt`，也可改用 `pip install -r requirements.txt`。

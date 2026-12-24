@@ -1,5 +1,8 @@
 # GUI 框架：Windows ARM64 目前使用社群維護的原生 PyQt5 wheel。
-PyQt5>=5.15.0; sys_platform != "win32" or platform_machine != "ARM64"
+# 固定 5.15.11，不可使用 5.15.12：該版內嵌的 qt.conf 資料在 import 後就被釋放，Qt 仍會讀取
+# （qpycore_qt_conf.cpp 少了 static），建立 QApplication 時會 segmentation fault（Linux 實測 -11）。
+# 日後有修正版時，須先通過 --self-test 再升級。
+PyQt5==5.15.11; sys_platform != "win32" or platform_machine != "ARM64"
 PyQt5-WinARM64==5.15.11.post1; sys_platform == "win32" and platform_machine == "ARM64"
 PyQt5-sip-WinARM64==12.17.0; sys_platform == "win32" and platform_machine == "ARM64"
 
