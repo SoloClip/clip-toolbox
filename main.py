@@ -229,7 +229,7 @@ from PyQt5.QtWidgets import (
     QLabel, QProgressDialog, QLineEdit, QPushButton, QComboBox, QMessageBox,
     QCheckBox, QHBoxLayout, QFrame, QFileDialog, QProgressBar,
     QSizePolicy, QScrollArea,
-    QSlider, QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout
+    QSlider, QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout, QPlainTextEdit
 )
 from PyQt5.QtCore import (
     Qt, QThread, pyqtSignal, pyqtSlot, QSize, QTimer, QRectF, QLineF,
@@ -245,7 +245,7 @@ from src.services.downloader import (
 from src.services.editor import VideoEditor, EncoderType, ProcessingDevice, get_gpu_vendor
 from src.services.subtitle import (
     SubtitleGenerator, SubtitleConfig, LANGUAGE_OPTIONS, MODEL_OPTIONS, FORMAT_OPTIONS, list_vulkan_devices,
-    default_thread_count,
+    default_thread_count, parse_prompt_words, parse_replacements,
 )
 from src.services.separator import (
     AudioSeparator, SeparationConfig, list_directml_adapters,
@@ -1976,6 +1976,44 @@ class MainWindow(QMainWindow):
         vad_row.addWidget(threads_label)
         vad_row.addWidget(self.subtitle_threads_spin)
         layout.addLayout(vad_row)
+
+        # 自訂詞彙：提示詞在辨識時參考，取代規則在辨識後修正；兩者可單獨使用。
+        vocab_frame = QFrame()
+        vocab_frame.setStyleSheet("background-color: #f5f5f5; border-radius: 5px;")
+        vocab_row = QHBoxLayout(vocab_frame)
+
+        def vocab_panel(title, placeholder, tooltip):
+            panel = QVBoxLayout()
+            label = QLabel(title)
+            label.setStyleSheet("font-weight: bold;")
+            label.setToolTip(tooltip)
+            edit = QPlainTextEdit()
+            edit.setPlaceholderText(placeholder)
+            edit.setToolTip(tooltip)
+            edit.setFixedHeight(90)
+            edit.setTabChangesFocus(True)
+            edit.setStyleSheet("background-color: white; font-size: 13px;")
+            panel.addWidget(label)
+            panel.addWidget(edit)
+            vocab_row.addLayout(panel, 1)
+            return edit
+
+        self.subtitle_prompt_edit = vocab_panel(
+            "提示詞（每行一個詞，辨識時參考）",
+            "例如：\n林霈岑\n曜澄科技",
+            "辨識時提示 Whisper 這些詞可能出現，適合人名、品牌與專有名詞。\n"
+            "只是提示，不保證每次都正確；和常見詞同音的詞（例如「鏡界」與「境界」）較難改善，請搭配取代規則。\n"
+            "辨識語言為中文時，加入提示詞會讓輸出帶有標點符號。",
+        )
+        self.subtitle_replace_edit = vocab_panel(
+            "取代規則（每行一條：錯字 => 正確詞）",
+            "例如：\n境界工作室 => 鏡界工作室\n林佩岑 => 林霈岑",
+            "辨識完成後把左邊的字直接換成右邊的詞，一定會取代。\n"
+            "在繁體轉換之後套用，請用繁體撰寫；英文大小寫需完全相同；只在同一段字幕內取代。\n"
+            "右邊留空表示刪除該字；也接受全形的「＝＞」。",
+        )
+        layout.addWidget(vocab_frame)
+
         note = QLabel(
             "macOS / Windows ARM64 使用隨程式內附的 Whisper.cpp（CPU）；首次輸出只需下載模型。"
             if sys.platform == "darwin" or windows_arm else
@@ -2091,6 +2129,7 @@ class MainWindow(QMainWindow):
                         self.subtitle_language_combo, self.subtitle_format_combo,
                         self.subtitle_device_combo, self.subtitle_model_combo,
                         self.subtitle_vad_check, self.subtitle_threads_spin,
+                        self.subtitle_prompt_edit, self.subtitle_replace_edit,
                         self.subtitle_output_browse_btn):
             control.setEnabled(not running)
         self.on_subtitle_language_changed()
@@ -2105,6 +2144,14 @@ class MainWindow(QMainWindow):
         if self.subtitle_device_combo.currentIndex() < 0:
             QMessageBox.warning(self, "未選擇處理設備", "請重新選擇 GPU 或 CPU。")
             return
+        replacements, bad_lines = parse_replacements(self.subtitle_replace_edit.toPlainText())
+        if bad_lines:
+            QMessageBox.warning(
+                self, "取代規則格式錯誤",
+                "第 " + "、".join(map(str, bad_lines)) + " 行的格式不正確。\n"
+                "請改成「錯字 => 正確詞」，例如：境界工作室 => 鏡界工作室",
+            )
+            return
         vendor, gpu_name, uuid, ambiguous = self.subtitle_device_combo.currentData()
         config = SubtitleConfig(
             source=source,
@@ -2116,6 +2163,8 @@ class MainWindow(QMainWindow):
             vendor=vendor, gpu_name=gpu_name, gpu_uuid=uuid, ambiguous_gpu=ambiguous,
             vad=self.subtitle_vad_check.isChecked(),
             threads=self.subtitle_threads_spin.value(),
+            prompt_words=parse_prompt_words(self.subtitle_prompt_edit.toPlainText()),
+            replacements=replacements,
         )
         self._set_subtitle_running(True)
         self.subtitle_progress_bar.setValue(0)
@@ -2417,6 +2466,7 @@ class MainWindow(QMainWindow):
         "subtitle_traditional_check", "subtitle_vad_check",
     )
     _PREF_SPINS = ("subtitle_threads_spin",)
+    _PREF_TEXTS = ("subtitle_prompt_edit", "subtitle_replace_edit")
     # 四個預設路徑都以程式所在位置為基準，與自訂絕對路徑分開保存。
     _DEFAULT_OUTPUT_SUBDIRS = {
         "location_input": "downloads",
@@ -2568,6 +2618,9 @@ class MainWindow(QMainWindow):
             # bool 是 int 的子類別，需排除；超出範圍由 QSpinBox 自動夾到上下限。
             if isinstance(value, int) and not isinstance(value, bool):
                 getattr(self, name).setValue(value)
+        for name in self._PREF_TEXTS:
+            if isinstance(prefs.get(name), str):
+                getattr(self, name).setPlainText(prefs[name])
         legacy_defaults = self._legacy_default_output_fields(prefs)
         for name in self._PREF_PATHS:
             value = prefs.get(name)
@@ -2595,6 +2648,8 @@ class MainWindow(QMainWindow):
             getattr(self, name).toggled.connect(self._schedule_preferences_save)
         for name in self._PREF_SPINS:
             getattr(self, name).valueChanged.connect(self._schedule_preferences_save)
+        for name in self._PREF_TEXTS:
+            getattr(self, name).textChanged.connect(self._schedule_preferences_save)
         for name in self._PREF_PATHS:
             getattr(self, name).textChanged.connect(self._schedule_preferences_save)
         self.remember_settings_check.toggled.connect(self._on_remember_settings_changed)
@@ -2645,6 +2700,8 @@ class MainWindow(QMainWindow):
             data[name] = getattr(self, name).isChecked()
         for name in self._PREF_SPINS:
             data[name] = getattr(self, name).value()
+        for name in self._PREF_TEXTS:
+            data[name] = getattr(self, name).toPlainText()
         for name in self._PREF_PATHS:
             value = getattr(self, name).text()
             if (not value or not Path(value).is_absolute()
@@ -2685,7 +2742,7 @@ class MainWindow(QMainWindow):
             remembered = True
         self.remember_settings_check.setChecked(remembered)
         memory.addWidget(self.remember_settings_check)
-        description = QLabel("記憶各分頁的畫質、設備、編碼器、語言、模型、格式、執行緒數、勾選選項與輸出資料夾。"
+        description = QLabel("記憶各分頁的畫質、設備、編碼器、語言、模型、格式、執行緒數、自訂詞彙、勾選選項與輸出資料夾。"
                              "預設輸出位置跟隨程式所在資料夾；自訂位置保留絕對路徑。"
                              "不保存影片網址、來源檔案、剪輯時間軸。")
         description.setStyleSheet("color: #666;")

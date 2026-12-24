@@ -108,11 +108,116 @@ class SubtitleConfig:
     vad: bool = True
     # 0 表示使用全部 CPU 執行緒；whisper-cli 自身預設只用 4 個。
     threads: int = 0
+    # 自訂詞彙：提示詞讓辨識偏向這些詞；取代規則為 (錯字, 正確詞)，在輸出前套用。
+    prompt_words: tuple = ()
+    replacements: tuple = ()
 
 
 def default_thread_count():
     """全部 CPU 執行緒（邏輯處理器）數量。"""
     return max(1, os.cpu_count() or 1)
+
+
+# 取代規則的分隔符號；也接受中文輸入法常打出的全形版本。
+_REPLACE_ARROWS = ("=>", "＝＞")
+_CJK = re.compile(r"[぀-ヿ㐀-鿿豈-﫿]")
+# 與 whisper.cpp v1.8.4 tokenize() 相同的切詞規則。它以 std::regex 在 C locale 下處理 UTF-8 位元組，
+# 非 ASCII 位元組不算字母或數字，因此中日文會歸入「其他符號」那一類。
+_PROMPT_SPLIT = re.compile(rb"'s|'t|'re|'ve|'m|'ll|'d| ?[A-Za-z]+| ?[0-9]+| ?[^\sA-Za-z0-9]+|\s+(?!\S)|\s+")
+_GGML_MAGIC = 0x67676D6C
+_vocab_cache = {}
+
+
+def parse_prompt_words(text):
+    """每行一個提示詞；去除前後空白、略過空行，保留順序並去除重複。"""
+    words = []
+    for line in (text or "").splitlines():
+        word = line.strip()
+        if word and word not in words:
+            words.append(word)
+    return tuple(words)
+
+
+def parse_replacements(text):
+    """每行一條「錯字 => 正確詞」。回傳 (規則, 格式錯誤的行號)；右側留空表示刪除該詞。"""
+    rules, errors = [], []
+    for number, line in enumerate((text or "").splitlines(), 1):
+        if not line.strip():
+            continue
+        found = [(line.find(arrow), arrow) for arrow in _REPLACE_ARROWS if arrow in line]
+        if not found:
+            errors.append(number)
+            continue
+        index, arrow = min(found)
+        source, target = line[:index].strip(), line[index + len(arrow):].strip()
+        if not source:
+            errors.append(number)
+            continue
+        rules.append((source, target))
+    return tuple(rules), tuple(errors)
+
+
+def make_replacer(rules):
+    """長詞優先、一次掃描完成取代，避免「工具／工具箱」互相干擾或 A→B→C 連鎖取代。
+    同一個錯字出現多次時以最後一條為準。沒有規則時回傳 None。"""
+    mapping = dict(rules)
+    if not mapping:
+        return None
+    pattern = re.compile("|".join(re.escape(source) for source in sorted(mapping, key=len, reverse=True)))
+    return lambda text: pattern.sub(lambda match: mapping[match.group(0)], text)
+
+
+def build_prompt(words, language, to_simplified=None):
+    """組成 Whisper 的 initial prompt。
+    中文實測：Whisper 中文多輸出簡體，繁體提示詞對不上（例如「陳翊綸」0/10），轉成簡體並以
+    短句包裝效果最好（10/10），代價是輸出會開始帶標點。其他語言以詞彙清單提示。"""
+    if not words:
+        return ""
+    if language == "zh":
+        convert = to_simplified or (lambda value: value)
+        return "以下内容会提到" + "、".join(convert(word) for word in words) + "。"
+    separator = "、" if any(_CJK.search(word) for word in words) else ", "
+    return separator.join(words)
+
+
+def _load_vocab(model_path):
+    """讀取 ggml 模型檔中的詞表（與 whisper_model_load 相同的檔案格式），依檔案大小與修改時間快取。"""
+    path = Path(model_path)
+    stat = path.stat()
+    key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+    if key not in _vocab_cache:
+        with path.open("rb") as f:
+            (magic,) = struct.unpack("<I", f.read(4))
+            if magic != _GGML_MAGIC:
+                raise RuntimeError("Whisper 模型檔格式不正確，無法計算提示詞長度。")
+            hparams = struct.unpack("<11i", f.read(44))
+            n_mel, n_fft = struct.unpack("<2i", f.read(8))
+            f.seek(n_mel * n_fft * 4, os.SEEK_CUR)
+            (n_vocab,) = struct.unpack("<i", f.read(4))
+            tokens = set()
+            for _ in range(n_vocab):
+                (length,) = struct.unpack("<I", f.read(4))
+                tokens.add(f.read(length))
+        _vocab_cache[key] = (tokens, max(map(len, tokens)), hparams[5])
+    return _vocab_cache[key]
+
+
+def count_prompt_tokens(model_path, prompt):
+    """以 whisper.cpp 相同的方式（切詞後逐段最長比對詞表）計算提示詞的 token 數。
+    回傳 (token 數, 提示詞上限)；上限為 n_text_ctx/2 - 1（扣掉 1 個 prev 標記）。"""
+    tokens, longest, n_text_ctx = _load_vocab(model_path)
+    count = 0
+    for word in _PROMPT_SPLIT.findall(prompt.encode("utf-8")):
+        i, n = 0, len(word)
+        while i < n:
+            for j in range(min(n, i + longest), i, -1):
+                if word[i:j] in tokens:
+                    count += 1
+                    i = j
+                    break
+            else:
+                i += 1  # whisper.cpp 遇到無法比對的位元組會略過，不計入 token。
+    return count, n_text_ctx // 2 - 1
 
 
 @dataclass(frozen=True)
@@ -270,6 +375,18 @@ class SubtitleGenerator:
 
     def _emit(self, progress, message, state="處理中"):
         self._callback(float(progress), str(message), state)
+
+    @staticmethod
+    def _simplifier():
+        """提示詞轉簡體用；OpenCC 無法使用時回傳 None，提示詞維持原樣（不影響轉錄）。"""
+        try:
+            from opencc import OpenCC
+            try:
+                return OpenCC("t2s").convert
+            except Exception:
+                return OpenCC("t2s.json").convert
+        except Exception:
+            return None
 
     @staticmethod
     def _converter():
@@ -495,7 +612,7 @@ class SubtitleGenerator:
             return str(path)
 
     @staticmethod
-    def _write_formats(document, work, formats, convert):
+    def _write_formats(document, work, formats, convert, replace=None):
         segments = document.get("transcription")
         if not isinstance(segments, list):
             raise RuntimeError("Whisper.cpp 的 JSON 缺少 transcription。")
@@ -505,13 +622,16 @@ class SubtitleGenerator:
                 raise RuntimeError("Whisper.cpp 字幕資料格式不正確。")
             offsets = segment.get("offsets", {})
             start, end = int(offsets["from"]), int(offsets["to"])
-            text = segment["text"].strip()
             if convert:
                 segment["text"] = convert(segment["text"])
-                text = segment["text"].strip()
                 for token in segment.get("tokens", []):
                     if isinstance(token, dict) and isinstance(token.get("text"), str):
                         token["text"] = convert(token["text"])
+            if replace:
+                # 取代規則在繁體轉換之後套用，規則可用繁體撰寫；只改整段文字，
+                # token 會把詞切開，不做取代。跨段切開的詞不會被取代。
+                segment["text"] = replace(segment["text"])
+            text = segment["text"].strip()
             if text and end > start >= 0:
                 rows.append((start, end, text))
         paths = []
@@ -576,6 +696,12 @@ class SubtitleGenerator:
             if isinstance(config.threads, bool) or not isinstance(config.threads, int) or config.threads < 0:
                 raise RuntimeError("執行緒數必須是正整數。")
             threads = config.threads or default_thread_count()
+            if not all(isinstance(word, str) for word in config.prompt_words):
+                raise RuntimeError("提示詞格式不正確。")
+            if not all(isinstance(rule, tuple) and len(rule) == 2 and all(isinstance(x, str) for x in rule)
+                       for rule in config.replacements):
+                raise RuntimeError("取代規則格式不正確。")
+            replace = make_replacer(config.replacements)
             self._check_cancel()
             self._emit(0, "正在檢查 Whisper.cpp 與處理設備…")
             convert = self._converter() if config.traditional and config.language in ("zh", "yue") else None
@@ -595,6 +721,14 @@ class SubtitleGenerator:
             if not exe:
                 raise RuntimeError("找不到 Whisper.cpp 執行檔。")
             model = self._model(config.model)
+            prompt = build_prompt(config.prompt_words, config.language,
+                                  self._simplifier() if config.language == "zh" else None)
+            prompt_tokens = 0
+            if prompt:
+                prompt_tokens, prompt_limit = count_prompt_tokens(model, prompt)
+                if prompt_tokens > prompt_limit:
+                    raise RuntimeError(f"提示詞太長（{prompt_tokens} 個 token，上限 {prompt_limit}），"
+                                       "請刪減部分詞彙後再試。")
             vad = self._vad() if config.vad else None
             self.output_dir.mkdir(parents=True, exist_ok=True)
             # 將暫存音訊放在模型所在資料夾，讓跨磁碟或中文輸出路徑也能使用 ASCII 模型相對路徑。
@@ -617,9 +751,14 @@ class SubtitleGenerator:
                     "--threads", str(threads),
                     "--output-json-full" if config.output_format in ("json", "all") else "--output-json",
                     "--print-progress", "--temperature", "0", "--no-fallback", "--no-speech-thold", "0.3",
-                    "--logprob-thold", "-0.7", "--max-context", "0", "--max-len", "42",
-                    "--split-on-word", "--suppress-nst",
+                    # 沒有提示詞時不沿用前文（0），避免幻覺與重複。whisper.cpp 在 0 時連提示詞也會關閉，
+                    # 因此有提示詞時把上下文設為「提示詞 token 數 + 1 個 prev 標記」：
+                    # 每個視窗都只帶完整提示詞，不夾帶前一段的辨識結果。
+                    "--logprob-thold", "-0.7", "--max-context", str(prompt_tokens + 1 if prompt_tokens else 0),
+                    "--max-len", "42", "--split-on-word", "--suppress-nst",
                 ]
+                if prompt_tokens:
+                    command += ["--prompt", prompt, "--carry-initial-prompt"]
                 # 所選 Vulkan 實體卡經 mask 後應為 Vulkan0。CPU 模式明確禁止 GPU。
                 if not device:
                     command += ["--no-gpu"]
@@ -631,6 +770,14 @@ class SubtitleGenerator:
                 env["PATH"] = str(exe.parent) + os.pathsep + env.get("PATH", "")
                 if sys.platform.startswith("linux"):
                     env["LD_LIBRARY_PATH"] = str(exe.parent) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+                run_command = command
+                if prompt_tokens and os.name == "nt":
+                    # Windows 版 whisper-cli 以系統字碼頁讀取命令列參數（例如 Big5 無法表示簡體字），
+                    # 改用 UTF-8 參數檔傳入：「@檔名」且檔案每行一個參數。
+                    if any(ch in arg for arg in command[1:] for ch in "\r\n"):
+                        raise RuntimeError("提示詞不可包含換行。")
+                    (work / "args.txt").write_text("\n".join(command[1:]), encoding="utf-8", newline="\n")
+                    run_command = [command[0], "@args.txt"]
                 verified = not device
                 logged_gpus = {}
                 vad_initializing = False
@@ -676,6 +823,10 @@ class SubtitleGenerator:
                         vad_initializing = False
                     if re.search(r"no speech (?:segments|detected)|no speech found", line, re.I):
                         silent = True
+                    # 正常情況不會出現：代表提示詞 token 數計算與 Whisper.cpp 不一致，提示詞開頭會被截掉。
+                    if "initial prompt is too long" in line:
+                        raise RuntimeError("提示詞長度與 Whisper.cpp 計算不一致，已停止以免開頭的詞被忽略。"
+                                           "請刪減提示詞後再試。\n" + line)
                     match = re.search(r"\bprogress\s*=\s*(\d{1,3})%", line, re.I)
                     if match:
                         vad_initializing = False
@@ -683,7 +834,7 @@ class SubtitleGenerator:
                             raise gpu_error("Whisper.cpp 未確認使用所選 Vulkan GPU，已停止。")
                         percent = min(98, int(match.group(1)))
                         self._emit(percent, f"正在辨識字幕… {percent}%")
-                code, logs = self._run_process(command, work, env, on_line)
+                code, logs = self._run_process(run_command, work, env, on_line)
                 if not verified:
                     raise gpu_error("Whisper.cpp 未確認使用所選 Vulkan GPU，", logs)
                 if code:
@@ -699,7 +850,7 @@ class SubtitleGenerator:
                 self._check_cancel()
                 self._emit(99, "正在轉換繁體中文並輸出字幕…" if convert else "正在輸出字幕…")
                 formats = _EXTENSIONS if config.output_format == "all" else (config.output_format,)
-                paths = self._write_formats(document, work, formats, convert)
+                paths = self._write_formats(document, work, formats, convert, replace)
                 targets = self._publish(paths, source.stem)
                 state, message, progress = "完成", "字幕輸出完成：" + "、".join(p.name for p in targets), 100
                 if not document.get("transcription"):

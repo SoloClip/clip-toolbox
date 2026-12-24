@@ -70,6 +70,50 @@ def check_subtitles(root):
     require(json.loads((root / "subtitle.json").read_text(encoding="utf-8")) == sample,
             "JSON 字幕不正確")
     print("PASS: 5 種字幕格式（使用合成字幕資料，非語音模型推論）")
+    check_custom_vocabulary(root)
+
+
+def check_custom_vocabulary(root):
+    import struct
+    from src.services.subtitle import (
+        SubtitleGenerator, build_prompt, count_prompt_tokens, make_replacer,
+        parse_prompt_words, parse_replacements,
+    )
+    require(parse_prompt_words(" 林霈岑 \n\n曜澄科技\n林霈岑\n") == ("林霈岑", "曜澄科技"),
+            "提示詞解析錯誤（空白、空行、重複）")
+    rules, errors = parse_replacements("境界 => 鏡界\n\n林佩岑 ＝＞ 林霈岑\n缺少箭頭\n => 沒有錯字\n嗯 =>\n")
+    require(rules == (("境界", "鏡界"), ("林佩岑", "林霈岑"), ("嗯", "")) and errors == (4, 5),
+            f"取代規則解析錯誤：{rules} {errors}")
+    replace = make_replacer((("工具", "X"), ("工具箱", "Y"), ("A", "B"), ("B", "C")))
+    require(replace("工具箱和工具 A") == "Y和X B", "取代規則沒有長詞優先或發生連鎖取代")
+    require(make_replacer(()) is None, "沒有規則時不應建立取代函式")
+    require(build_prompt(("陳翊綸", "曜澄"), "zh", lambda s: s.replace("陳", "陈")) == "以下内容会提到陈翊綸、曜澄。",
+            "中文提示詞格式錯誤")
+    require(build_prompt(("SoloClip", "OpenAI"), "en") == "SoloClip, OpenAI", "英文提示詞格式錯誤")
+    require(build_prompt((), "zh") == "", "沒有提示詞時應為空字串")
+
+    # 取代規則在繁體轉換之後套用到整段文字，各格式一致。
+    sample = {"transcription": [{"offsets": {"from": 0, "to": 1000}, "text": "欢迎来到境界工作室",
+                                 "tokens": [{"text": "境界"}]}]}
+    SubtitleGenerator._write_formats(sample, root, ("srt", "txt", "json"),
+                                     lambda s: s.replace("欢迎来到", "歡迎來到"),
+                                     make_replacer((("境界", "鏡界"),)))
+    require("歡迎來到鏡界工作室" in (root / "subtitle.srt").read_text(encoding="utf-8"), "SRT 未套用取代規則")
+    require("歡迎來到鏡界工作室" in (root / "subtitle.txt").read_text(encoding="utf-8"), "TXT 未套用取代規則")
+    saved = json.loads((root / "subtitle.json").read_text(encoding="utf-8"))
+    require(saved["transcription"][0]["text"] == "歡迎來到鏡界工作室", "JSON 未套用取代規則")
+
+    # 以最小 ggml 模型檔驗證詞表讀取與 whisper.cpp 相同的切詞＋最長比對（含略過未知位元組）。
+    vocab = ["剪", "輯", "剪輯", ",", "Solo", " Clip"]
+    model = root / "ggml-vocab-test.bin"
+    with model.open("wb") as f:
+        f.write(struct.pack("<I11i", 0x67676D6C, len(vocab), 1500, 384, 6, 4, 448, 384, 6, 4, 80, 1))
+        f.write(struct.pack("<2i", 1, 1) + struct.pack("<f", 0.0) + struct.pack("<i", len(vocab)))
+        for token in vocab:
+            data = token.encode("utf-8")
+            f.write(struct.pack("<I", len(data)) + data)
+    require(count_prompt_tokens(model, "剪輯, Solo Clip") == (4, 223), "提示詞 token 數計算錯誤")
+    print("PASS: 自訂詞彙（提示詞格式、取代規則、token 計算）")
 
 
 def check_gui(module, root, app):
@@ -117,6 +161,8 @@ def check_gui(module, root, app):
             all_threads = max(1, os.cpu_count() or 1)
             require(window.subtitle_threads_spin.value() == all_threads, "字幕執行緒預設不是全部 CPU 執行緒")
             require(window.subtitle_threads_spin.maximum() == all_threads, "字幕執行緒上限不是 CPU 執行緒數")
+            require(not window.subtitle_prompt_edit.toPlainText() and not window.subtitle_replace_edit.toPlainText(),
+                    "自訂詞彙預設應為空白")
             require(window.cb_avoid_vp09.toolTip() == "部分剪輯軟體無法很好支援VP09影片",
                     "VP09 提示文字遺失")
             require(window.remember_settings_check.isChecked(), "預設未啟用記憶設定")
@@ -134,6 +180,8 @@ def check_gui(module, root, app):
             require(index >= 0, "缺少 WebVTT")
             window.subtitle_format_combo.setCurrentIndex(index)
             window.subtitle_threads_spin.setValue(1)
+            window.subtitle_prompt_edit.setPlainText("林霈岑\n曜澄科技")
+            window.subtitle_replace_edit.setPlainText("境界 => 鏡界")
             window._save_preferences()
             prefs = window._read_preferences()
             for field, folder in window._DEFAULT_OUTPUT_SUBDIRS.items():
@@ -157,6 +205,9 @@ def check_gui(module, root, app):
             try:
                 require(reopened.subtitle_format_combo.currentData() == "vtt", "重開視窗未還原設定")
                 require(reopened.subtitle_threads_spin.value() == 1, "重開視窗未還原字幕執行緒數")
+                require(reopened.subtitle_prompt_edit.toPlainText() == "林霈岑\n曜澄科技"
+                        and reopened.subtitle_replace_edit.toPlainText() == "境界 => 鏡界",
+                        "重開視窗未還原自訂詞彙")
                 for field, folder in reopened._DEFAULT_OUTPUT_SUBDIRS.items():
                     expected = custom if field == "output_path_input" else moved / "output" / folder
                     require(Path(getattr(reopened, field).text()) == expected,
